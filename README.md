@@ -211,7 +211,7 @@ in the token accounting.
 |---|---|
 | `/orchestrate <task>` | Plans waves — agent, model, worktree, dependencies, cost — then stops and asks |
 | `/brainstorm <topic>` | No code, no edits. Prior-art recon (web + repo), then one numbered question per message, then alternatives with trade-offs, ending in an `/orchestrate` score |
-| `/handoff [note]` | Closes a conductor session at a phase boundary: updates `PLAN.md`, writes `HANDOFF.md`, validates it with `handoff_check.py`, hands over the `/clear` |
+| `/handoff [note]` | Closes a conductor session at a phase boundary: updates `PLAN.md`, writes the handoff, validates it with `handoff_check.py`, then asks how to continue — a new tab, `/clear` here, or not yet |
 | `/board` | Starts the board, returns the link. `--lan` also binds to the network |
 | `/tree` | Prints the tree, waves, worktrees and a mermaid diagram as text |
 | `/maestro:peers` | Lists the other live conductors on this machine — the address to message each by, repo, branch, lanes in flight, files being written — see *Coordinating conductors* |
@@ -522,9 +522,10 @@ done, PR opened — the conductor runs `/handoff` and the session ends.
 
 `/handoff` refuses to run mid-wave (the ledger, re-check state, and report
 store are keyed to the session id; clearing with agents in flight orphans
-them). Otherwise it updates `PLAN.md`, writes `.claude/maestro/HANDOFF.md` —
-goal, decisions with one-line rationale, world state, open questions, next
-actions — and validates it:
+them). Otherwise it updates `PLAN.md`, writes the handoff to
+`.claude/maestro/handoffs/<session>.md` (the first 8 characters of the session
+id) — goal, decisions with one-line rationale, world state, open questions,
+next actions — and validates it:
 
 ```bash
 python3 maestro/scripts/handoff_check.py
@@ -534,8 +535,16 @@ The validator is what makes the handoff trustworthy blind: required sections,
 a 120-line cap, no fenced block over 20 lines (pointers, not payloads), every
 backticked path resolved on disk, every `branch:` resolved in git, every
 `worktree:` a real directory. The conductor iterates until `HANDOFF PASS`,
-then prints the `/clear` and the one-line seed for the next session. The next
-conductor reads `HANDOFF.md` before its opening Score and starts from `Next`.
+marks the handoff ready, then asks how to continue: **Continue in a new tab**
+(a tab opens and picks the handoff up by itself), **Continue here** (type
+`/clear`), or **Not yet**. The next conductor reads the handoff before its
+opening Score and starts from `Next`. `.claude/maestro/HANDOFF.md` is a copy of
+the latest one, kept for resuming by hand.
+
+A handoff is claimed once. It goes to a session launched to continue it, or to
+the same terminal after `/clear` within 15 minutes of choosing **Continue
+here**. It never goes to a session someone simply opens, and a handoff written
+before this change is never injected.
 
 A handoff beats `/compact`: compaction is one uncontrolled summarization at
 the session's largest context size, and what it keeps is not up to you.
@@ -548,7 +557,19 @@ The conductor writes `question.json` before it asks. That fires a macOS
 notification, an OSC-9 terminal flag, an ntfy push, and a full-width card on the
 board with the options as buttons. Clicking one copies its number.
 
+When no agents are in flight, the conductor asks through a real dialog
+(`AskUserQuestion`), your pick first. When agents are in flight it prints the
+`✋` list and the board card instead, because a dialog holds the conductor's
+turn open and it could not act on a lane that finishes. The lesson review
+offers four options, and a typed answer is treated as an edit. The sweep
+skill's setup question follows the same rule.
+
 Asking does not stop the orchestra — unblocked lanes keep running.
+
+The board shows a session as needing you only while its Claude process is still
+running — a session records the process id at start; an older ledger with no
+recorded process counts as live for 24 hours after its last update — and ending
+a session clears its open question.
 
 ---
 
@@ -784,8 +805,9 @@ so one orphaned by a deleted session dir dies on its own.
     events.jsonl           every hook payload, appended
     state.json             the reconstructed agent tree; each finished node
                            keeps the tail of the agent's best report (`result`),
-                           its `report_status`, and its token spend
-                           (`tokens`, `usage`)
+                           its `report_status` (`delivered`,
+                           `queued` behind the conductor's turn, `recovered`,
+                           or `missing`), and its token spend (`tokens`, `usage`)
     reports/<agent-id>.md  the full report, kept whether or not the harness
                            managed to deliver it
     recheck.json           findings already said, so none repeats
@@ -795,7 +817,9 @@ so one orphaned by a deleted session dir dies on its own.
   baselines/               reference images
   mocks/                   HTML mocks from /brainstorm
   PLAN.md                  the conductor's durable ledger
-  HANDOFF.md               the validated phase-boundary handoff (/handoff)
+  handoffs/<session>.md    that session's validated handoff (/handoff)
+  handoffs/<session>.json  its record: ready, and claimed once
+  HANDOFF.md               the latest handoff, copied for resuming by hand
   sweeps/<slug>/           frozen plan, item index, policy versions, findings,
                            amendments, and pace history for one sweep
 
@@ -806,6 +830,8 @@ so one orphaned by a deleted session dir dies on its own.
     rejected.jsonl         append-only, tracked in the store's own git repo
   lessons-approved.jsonl   the approvals ledger ($MAESTRO_LESSONS_APPROVALS)
   tweaks.md                Maestro changes requested via `lessons.py tweak`
+  handoff-claims/          a terminal's 15-minute claim on a handoff after
+                           "Continue here"
   sessions/<session>       where that session's ledger is pinned
                            ($MAESTRO_SESSIONS_DIR; pruned after 30 days)
   usage.json               latest statusline rate-limit snapshot, read by
@@ -815,7 +841,7 @@ so one orphaned by a deleted session dir dies on its own.
                                     uncommitted by `publish`; the user commits it
 ```
 
-Add `.claude/maestro/` to `.gitignore`; commit `baselines/` if you want visual
+Add `**/.claude/maestro/` to `.gitignore`; commit `baselines/` if you want visual
 regression references in the repo, and commit `.claude/maestro-lessons.md` if
 you want repo-scoped lessons shared with the team.
 
@@ -829,6 +855,14 @@ you want repo-scoped lessons shared with the team.
   Prefer flat fan-out from the conductor for work whose results you need; use
   `section-lead` for isolation, not for summarising. This needs a platform
   capability, not a prompt change.
+- **The dialog is not used while agents are in flight.** It holds the
+  conductor's turn open, so mid-wave questions are printed with the `✋` list
+  and the board card, and you answer by typing.
+- **"Continue here" needs Maestro to identify the running Claude process.**
+  Where it cannot (Claude Code running as `node`), the command refuses and the
+  conductor gives you the by-hand line instead.
+- A lane keeps the description it was dispatched with; its latest command shows
+  as its `activity`.
 - Parent linkage depends on worktree naming — see *How the tree is built*.
 - Token totals refresh on stop events only: a live agent shows nothing until
   its first `SubagentStop`, and an agent whose stop never matches its node
