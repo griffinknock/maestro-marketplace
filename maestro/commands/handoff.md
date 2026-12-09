@@ -1,5 +1,5 @@
 ---
-description: Close out this conductor session at a phase boundary — write a validated HANDOFF.md, then hand the user the /clear.
+description: Close out this conductor session at a phase boundary — write a validated handoff, then ask how to continue (a new tab, or /clear here).
 argument-hint: [optional note on where the next session should pick up]
 ---
 
@@ -25,7 +25,8 @@ and points at the right places. That is what you produce now.
 
    If that lists any candidates, run the `/maestro:lessons` review flow now,
    before writing the handoff — a candidate carries this session's id, and
-   this session is about to end. Skip only if the user says skip. The
+   this session is about to end. It asks through the dialog, since no agents
+   are in flight here. Skip only if the user says skip. The
    deadline never licenses an approval: run `accept` (or `publish`/`trust`)
    only on the user's explicit yes to that exact entry — anything they have not
    answered stays pending for the next session.
@@ -86,8 +87,8 @@ and points at the right places. That is what you produce now.
    - **Continue in a new tab** — run
      `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/handoff.py" launch --session "$CLAUDE_CODE_SESSION_ID"`.
      The new session picks the handoff up by itself. Say this tab can be
-     closed. If it prints `"ok": false`, show the error and offer the other
-     two options.
+     closed. If it fails (a non-zero exit, or `"ok": false` in its output),
+     show the error and offer the other two options.
    - **Continue here** — run
      `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/handoff.py" claim-here --session "$CLAUDE_CODE_SESSION_ID"`,
      then print only this, and stop: "Type `/clear`. The fresh session picks

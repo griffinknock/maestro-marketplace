@@ -56,7 +56,19 @@ Register the question first — write `.claude/maestro/<session-id-prefix>/quest
 {"question": "...", "why": "what it blocks", "options": [{"label": "...", "note": "why", "pick": true}, {"label": "..."}], "blocking": true}
 ```
 
-Then ask — at most 4 numbered options, your pick marked with its reason:
+Then ask. Use the dialog only when no agents are in flight; otherwise print
+the card.
+
+**No agents are in flight** (brainstorming, a plan to approve, a handoff):
+call `AskUserQuestion`. At most 4 options. Put your pick first and end its
+label with "(Recommended)"; each option's description says what choosing it
+means and why. The user may see only the dialog, so the question must make
+sense without the text above it. One question per call, unless a command
+says to batch them.
+
+**Agents are in flight:** a dialog holds your turn open, and until it is
+answered you cannot act on a lane that finishes. Print the question instead
+and end your turn, so finished work is still handled:
 
 ```
 ✋ NEED A CALL FROM YOU
@@ -65,9 +77,9 @@ Then ask — at most 4 numbered options, your pick marked with its reason:
   2) <option>
 ```
 
-Keep every unblocked lane running while you wait and say so
-(`waiting on Q1 · lanes 2 and 3 still working`). Delete `question.json` once
-answered. For layout or visual questions, show a throwaway HTML mock in
+Say what keeps running (`waiting on Q1 · lanes 2 and 3 still working`). Use
+the same printed form if `AskUserQuestion` is not available. Delete
+`question.json` once answered. For layout or visual questions, show a throwaway HTML mock in
 `.claude/maestro/mocks/<slug>.html` (2–3 variants in one file) rather than prose.
 
 If the answer is genuinely low-stakes, do not ask: pick, say so in a clause,

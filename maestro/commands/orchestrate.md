@@ -27,12 +27,14 @@ Do **not** start any work yet. Produce the score first.
 4. **The graph.** A ```mermaid flowchart LR with a subgraph per wave, nodes
    labelled `agent · model`, worktree branch in italics where relevant.
 
-5. **The decisions I need to make.** Every ambiguity, as numbered options with
-   your pick marked. If a choice is visual, write an HTML mock to
+5. **The decisions I need to make.** Print each ambiguity with its options in
+   the plan, then ask them through `AskUserQuestion`, up to four questions in
+   one call, your pick first. If a choice is visual, write an HTML mock to
    `.claude/maestro/mocks/` and give me the link rather than describing it.
 
 6. **Cost shape.** Rough token/wall-clock expectation, the maximum concurrency
    you plan to run, and where the phase boundaries fall — the points where you
    will `/handoff` and the user clears the session.
 
-Then stop and wait for me. Say exactly: `Approve, or tell me what to change.`
+Then ask with `AskUserQuestion`: **Approve** (first, recommended), **Change
+something**. Do not start work before the answer.
