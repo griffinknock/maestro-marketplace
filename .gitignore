@@ -7,3 +7,7 @@ __pycache__/
 *.py[cod]
 
 .DS_Store
+
+# Brainstorming mockups and browser-check screenshots. Working files, not source.
+.superpowers/
+.playwright-mcp/
