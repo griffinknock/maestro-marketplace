@@ -857,6 +857,20 @@ def stale_flag_case():
     row = board.summarise(ws, c.dir)
     check("the rail row does not ask for you", row["needsInput"] is False and row["liveSession"] is False, row)
 
+    # A process that died with a question open and no SessionEnd.
+    qd = Path(tempfile.mkdtemp())
+    (qd / "question.json").write_text('{"question": "?"}')
+    st = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
+    dead = board.served_state(st, now, is_claude=lambda p: False)
+    check("a dead session is served without needs_input", dead["needs_input"] is False and dead["liveSession"] is False, dead)
+    check("serving does not mutate the state", st["needs_input"] is True and "liveSession" not in st)
+    check("a dead session serves no question", board.open_question(qd, st, now, is_claude=lambda p: False) is None)
+    alive = board.served_state(st, now, is_claude=lambda p: True)
+    check("a live session keeps needs_input", alive["needs_input"] is True and alive["liveSession"] is True, alive)
+    check("a live session serves its question",
+          board.open_question(qd, st, now, is_claude=lambda p: True) == '{"question": "?"}')
+    check("an empty state passes through", board.served_state({"empty": True}, now) == {"empty": True})
+
 
 def main():
     tokens_case()

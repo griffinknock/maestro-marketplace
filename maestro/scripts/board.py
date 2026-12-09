@@ -206,6 +206,29 @@ def session_live(state, now, is_claude=proc.is_claude):
     return now - (state.get("updated") or 0) <= 86400
 
 
+def served_state(state, now, is_claude=proc.is_claude):
+    """A copy of `state` for the dashboard: marked with liveSession, and never
+    asking for the user when the session is not live. Nothing is written back."""
+    if not state or state.get("empty"):
+        return state
+    out = dict(state)
+    out["liveSession"] = session_live(state, now, is_claude)
+    if not out["liveSession"]:
+        out["needs_input"] = False
+    return out
+
+
+def open_question(d, state, now, is_claude=proc.is_claude):
+    """The text of the session's open question, or None when there is none or
+    the session is not live."""
+    if not session_live(state, now, is_claude):
+        return None
+    try:
+        return (Path(d) / "question.json").read_text()
+    except OSError:
+        return None
+
+
 def summarise(repo, d):
     """One rail item: what it is, who named it, and how it is doing."""
     try:
@@ -501,7 +524,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/state":
             sid = q.get("id", [""])[0]
             data = state_by_id(sid) if sid else read_state(self.root)
-            return self._send(200, json.dumps(data, default=str))
+            return self._send(200, json.dumps(served_state(data, time.time()), default=str))
 
         if u.path == "/api/orchestrations":
             return self._send(200, json.dumps(
@@ -525,8 +548,9 @@ class Handler(BaseHTTPRequestHandler):
                         m = 0
                     if m != last:
                         last = m
-                        payload = json.dumps(
-                            state_by_id(sid) if sid else read_state(self.root), default=str)
+                        payload = json.dumps(served_state(
+                            state_by_id(sid) if sid else read_state(self.root),
+                            time.time()), default=str)
                         self.wfile.write(f"data: {payload}\n\n".encode())
                         self.wfile.flush()
                     else:
@@ -588,13 +612,12 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/question":
             sid = q.get("id", [""])[0]
             d = Path(sid) if sid else state_dir(self.root)
-            f = (d / "question.json") if d else None
-            if not f or not f.is_file():
-                return self._send(200, "null")
             try:
-                return self._send(200, f.read_text())
-            except OSError:
-                return self._send(200, "null")
+                s = json.loads((d / "state.json").read_text()) if d else {}
+            except (OSError, json.JSONDecodeError):
+                s = {}
+            text = open_question(d, s, time.time()) if d and s else None
+            return self._send(200, text if text is not None else "null")
 
         if u.path == "/api/dismiss":
             sid = q.get("id", [""])[0]
