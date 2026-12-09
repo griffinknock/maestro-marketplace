@@ -693,6 +693,24 @@ def scripts_dir_case():
           ctx.startswith("Maestro scripts: ") and Path(ctx.split(": ", 1)[1], "lessons.py").is_file(), ctx)
 
 
+def description_case():
+    print("\n  a node keeps the description it was dispatched with")
+    ws = workspace()
+    c = Conductor(PLUGIN, ws, "desc0000-0000-0000-0000-000000000000")
+    ids = c.dispatch(1, names=["scout-lanes"])
+    aid = ids["scout-lanes"]
+    c.fire(hook_event_name="PreToolUse", tool_name="Bash", agent_id=aid,
+           agent_type="scout-lanes",
+           tool_input={"command": "cd /private/tmp && ls", "description": "cd /private/tmp && ls"})
+    n = c.state()["nodes"][aid]
+    check("description is still the dispatch label", n.get("description") == "scout-lanes", n.get("description"))
+    check("the Bash call is recorded as activity", n.get("activity") == "cd /private/tmp && ls", n.get("activity"))
+    c.tool_call()
+    root = c.state()["nodes"]["root"]
+    check("the conductor keeps 'conducting'", root.get("description") == "conducting", root.get("description"))
+    check("the conductor's Bash call is its activity", root.get("activity") == "git status", root.get("activity"))
+
+
 def main():
     tokens_case()
     digest_case()
@@ -717,6 +735,7 @@ def main():
     merge_key_case()
     cross_root_peer_case()
     scripts_dir_case()
+    description_case()
     print("\n  " + ("PASS" if not FAILURES else f"FAIL ({len(FAILURES)})"))
     return 1 if FAILURES else 0
 

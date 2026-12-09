@@ -620,7 +620,7 @@ function nodeEl(n,openSet){
     `<span class="pill ${TIERPILL[tier]}">${tier}</span>`+
     (n.worktree?`<span class="pill blue">⑂ ${esc(n.worktree)}</span>`:'')+
     (n.tokens?`<span class="pill" title="${esc(tokTitle(n.usage))}">⛁ ${fmtTok(n.tokens)}</span>`:'')+
-    `<span class="desc">${esc(n.description||n.last_tool||'')}</span>`+
+    `<span class="desc">${esc(n.activity||n.description||n.last_tool||'')}</span>`+
     `<span class="tm">${ago(n.started)}${n.ended?' ⏹':''}</span>`;
   s.onclick=()=>{setTimeout(()=>{const o=new Set(prefs.get('open',[]));
     d.open?o.add(n.id):o.delete(n.id);prefs.set('open',[...o]);},0);};

@@ -1276,7 +1276,7 @@ def apply(state, payload, d=None):
             n["last_tool"] = tool
             n["in_tool_since"] = now     # a long Bash call is not a stall
             if tool == "Bash":
-                n["description"] = (ti.get("description") or ti.get("command") or "")[:120]
+                n["activity"] = (ti.get("description") or ti.get("command") or "")[:120]
 
     elif ev in ("PostToolUse", "PostToolUseFailure"):
         me = whoami(state, payload)
