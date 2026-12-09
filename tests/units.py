@@ -190,6 +190,37 @@ def handoff_case():
     shutil.rmtree(root, ignore_errors=True)
 
 
+def handoff_dir_case():
+    """A per-session handoff resolves its paths against the workspace, not the
+    shell's cwd: a conductor that has cd'd into src/ gets no false failures."""
+    print("\n=== handoff gate — per-session file, run from a subdirectory ===")
+    script = PLUGIN / "handoff_check.py"
+    ws = Path(tempfile.mkdtemp(prefix="maestro-handoff-dir-"))
+    subprocess.run(["git", "-C", str(ws), "init", "-q", "-b", "main"], check=True)
+    (ws / "src").mkdir()
+    (ws / "src" / "app.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", str(ws), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(ws), "-c", "user.email=t@example.com",
+                    "-c", "user.name=t", "commit", "-qm", "init"], check=True)
+
+    def handoff(key_file):
+        h = write_lines(ws / ".claude" / "maestro" / "handoffs" / "abcd1234.md", [
+            "# Handoff — per session", "## Goal", "x", "## Decisions", "- y",
+            "## World state", "- branch: main", f"- key files: `{key_file}` — entry",
+            "## Next", "1. go",
+        ])
+        return subprocess.run([sys.executable, str(script), str(h)],
+                              capture_output=True, text=True, cwd=ws / "src")
+
+    r = handoff("src/app.py:3")
+    check("handoffs/<sid8>.md passes when checked from a subdirectory",
+          r.returncode == 0 and "HANDOFF PASS" in r.stdout, r.stdout.strip())
+    r = handoff("src/missing.py:3")
+    check("and a missing path in it still fails",
+          r.returncode == 1 and "src/missing.py" in r.stdout, r.stdout.strip())
+    shutil.rmtree(ws, ignore_errors=True)
+
+
 def handback_rec(tid, message):
     return json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
         {"type": "tool_use", "id": tid, "name": "SubagentHandback",
@@ -876,6 +907,7 @@ def main():
     tokens_case()
     digest_case()
     handoff_case()
+    handoff_dir_case()
     handback_case()
     collide_case()
     workflow_case()
