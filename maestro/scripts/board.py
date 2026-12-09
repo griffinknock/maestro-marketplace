@@ -247,6 +247,9 @@ def summarise(repo, d, is_claude=proc.is_claude):
     m = meta_of(d)
     q = (d / "question.json").is_file()
     alive = session_live(s, time.time(), is_claude)
+    updated = s.get("updated")
+    if not isinstance(updated, (int, float)) or isinstance(updated, bool) or not updated:
+        updated = (d / "state.json").stat().st_mtime      # the rail sorts on it
     return {
         "id": str(d), "repo": str(repo), "repoName": repo.name,
         "session": s.get("session_id"),
@@ -260,7 +263,7 @@ def summarise(repo, d, is_claude=proc.is_claude):
         "lanes": len({n.get("lane") or n.get("id") for n in nodes}),
         "liveSession": alive,
         "needsInput": alive and (bool(s.get("needs_input")) or q),
-        "updated": s.get("updated") or (d / "state.json").stat().st_mtime,
+        "updated": updated,
         "conductor": (s.get("nodes") or {}).get("root", {}).get("status"),
     }
 

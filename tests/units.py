@@ -1042,6 +1042,9 @@ def stale_flag_case():
     mangled = roots / "gamma" / ".claude" / "maestro" / "flag4444"
     mangled.mkdir(parents=True)
     (mangled / "state.json").write_text('{"nodes": ["not", "a", "dict"]}')
+    odd = roots / "delta" / ".claude" / "maestro" / "flag5555"
+    odd.mkdir(parents=True)
+    (odd / "state.json").write_text('{"nodes": {}, "updated": "yesterday"}')
     snaps, real_pids, real_roots = [], getattr(proc, "claude_pids", None), os.environ.get("MAESTRO_ROOTS")
     proc.claude_pids = lambda: snaps.append(1) or {int(ENV["MAESTRO_CLAUDE_PID"])}
     os.environ["MAESTRO_ROOTS"] = str(roots / "none")
@@ -1068,6 +1071,8 @@ def stale_flag_case():
           by_repo.get("beta", {}).get("liveSession") is False, rows)
     check("a ledger that cannot be summarised is skipped, the rest still listed",
           "gamma" not in by_repo and {"alpha", "beta"} <= set(by_repo), sorted(by_repo))
+    check("a non-numeric `updated` does not break the rail's sort",
+          isinstance(by_repo.get("delta", {}).get("updated"), float), by_repo.get("delta"))
 
 
 def post_guard_case():
