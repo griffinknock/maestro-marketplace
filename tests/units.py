@@ -711,6 +711,67 @@ def description_case():
     check("the conductor's Bash call is its activity", root.get("activity") == "git status", root.get("activity"))
 
 
+def late_report_case():
+    print("\n  a report queued behind the conductor's turn")
+    def teammate(c, name):
+        ids = c.dispatch(1, names=[name])
+        c.fire(hook_event_name="PostToolUse", tool_name="Agent", tool_input={},
+               tool_response={"status": "teammate_spawned", "agent_id": ids[name],
+                              "team_name": "session-late"})
+        return ids[name]
+    def age_queue(c, aid, seconds):
+        sf = c.dir / "state.json"
+        st = json.loads(sf.read_text())
+        st["nodes"][aid]["queued_at"] = time.time() - seconds
+        st["nodes"][aid]["last_stop_at"] = time.time() - seconds
+        sf.write_text(json.dumps(st))
+
+    ws = workspace()
+    c = Conductor(PLUGIN, ws, "late0000-0000-0000-0000-000000000000")
+    aid = teammate(c, "scout-late")
+    c.tool_call()                                   # the conductor is mid-turn
+    c.finish(aid, "scout-late")
+    n = c.state()["nodes"][aid]
+    check("mid-turn teammate report is queued, not delivered", n.get("report_status") == "queued", n.get("report_status"))
+    c.tool_call()
+    check("nothing said inside the grace period", not c.msgs, c.msgs)
+    age_queue(c, aid, 120)
+    c.tool_call()
+    waiting = [m for m in c.msgs if "REPORT WAITING" in m]
+    check("the digest is handed over mid-turn", len(waiting) == 1 and "scout-late" in waiting[0], c.msgs)
+    check("the digest carries the report", "traced the attribution rules" in (waiting[0] if waiting else ""))
+    c.tool_call()
+    check("said once", len([m for m in c.msgs if "REPORT WAITING" in m]) == 1, c.msgs)
+    c.fire(hook_event_name="Stop")
+    check("the turn ending marks it delivered", c.state()["nodes"][aid].get("report_status") == "delivered")
+
+    c2 = Conductor(PLUGIN, workspace(), "late1111-0000-0000-0000-000000000000")
+    aid2 = teammate(c2, "scout-idle")
+    c2.fire(hook_event_name="Stop")                 # the conductor is idle
+    c2.finish(aid2, "scout-idle")
+    check("a report landing while the conductor is idle is delivered", c2.state()["nodes"][aid2].get("report_status") == "delivered")
+    c2.tool_call(); age_queue(c2, aid2, 120); c2.tool_call()
+    check("and is never announced as waiting", not [m for m in c2.msgs if "REPORT WAITING" in m], c2.msgs)
+
+    c3 = Conductor(PLUGIN, workspace(), "late2222-0000-0000-0000-000000000000")
+    ids3 = c3.dispatch(1, names=["scout-fg"])
+    c3.tool_call(); c3.finish(ids3["scout-fg"], "scout-fg")
+    check("a foreground agent's report is still delivered", c3.state()["nodes"][ids3["scout-fg"]].get("report_status") == "delivered")
+
+    # The stop can precede the teammate mark: TeammateIdle flips it to queued.
+    c4 = Conductor(PLUGIN, workspace(), "late3333-0000-0000-0000-000000000000")
+    ids4 = c4.dispatch(1, names=["scout-flip"])
+    aid4 = ids4["scout-flip"]
+    c4.tool_call()
+    c4.finish(aid4, "scout-flip")
+    check("unmarked agent finishing mid-turn is first recorded delivered",
+          c4.state()["nodes"][aid4].get("report_status") == "delivered")
+    c4.fire(hook_event_name="TeammateIdle", teammate_name="scout-flip",
+            agent_id=aid4, team_name="session-late")
+    check("TeammateIdle flips it to queued", c4.state()["nodes"][aid4].get("report_status") == "queued",
+          c4.state()["nodes"][aid4].get("report_status"))
+
+
 def main():
     tokens_case()
     digest_case()
@@ -736,6 +797,7 @@ def main():
     cross_root_peer_case()
     scripts_dir_case()
     description_case()
+    late_report_case()
     print("\n  " + ("PASS" if not FAILURES else f"FAIL ({len(FAILURES)})"))
     return 1 if FAILURES else 0
 

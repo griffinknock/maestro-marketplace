@@ -359,6 +359,10 @@ context, so the budget is **silence, unless there is a finding**.
 - **An undelivered report.** A subagent's report the harness swallowed —
   recovered from its transcript, or lost. See *It re-delivers reports the
   harness swallowed* below.
+- **A report waiting behind your turn.** A teammate's or background agent's
+  report is queued until the conductor's turn ends. After
+  `MAESTRO_LATE_REPORT_SECONDS` the re-check hands over a `REPORT WAITING`
+  digest so you can use it now.
 - **A stalled agent.** An agent with no sign of life for `MAESTRO_STALL_SECONDS`
   (default `600`, ten minutes): no tool call and no write to its own
   transcript. A write to the transcript counts as life, so a long-running
@@ -749,6 +753,7 @@ so one orphaned by a deleted session dir dies on its own.
 | `MAESTRO_BG_GUARD` | on | `0` lets subagents run background Bash and stops holding teammates that idle on one |
 | `MAESTRO_STALL_SECONDS` | `600` | Silence (no tool call, no transcript write) before an agent counts as stalled |
 | `MAESTRO_REPORT_GRACE` | `5` | Seconds to let a resend land before reporting loss |
+| `MAESTRO_LATE_REPORT_SECONDS` | `90` | Seconds a finished report may sit queued behind the conductor's turn before its digest is handed over |
 | `MAESTRO_REPORT_MAX` | `40000` | Characters of a report kept on disk |
 | `MAESTRO_INBOX_PRUNE` | on | `0` stops maestro removing stale idle pings from the mailbox |
 | `MAESTRO_IDLE_CATCH` | `1.5` | Seconds to wait on `TeammateIdle` for the frame to be written |

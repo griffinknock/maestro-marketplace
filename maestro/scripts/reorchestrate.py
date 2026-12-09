@@ -46,6 +46,8 @@ Env:
   MAESTRO_REORCH=0          disable entirely
   MAESTRO_STALL_SECONDS     silence before an agent counts as stalled (600)
   MAESTRO_REPORT_GRACE      seconds to let a resend land before crying loss (5)
+  MAESTRO_LATE_REPORT_SECONDS  seconds a report may sit queued behind the
+                            conductor's turn before its digest is handed over (90)
   MAESTRO_DEBUG=1           errors to stderr
 """
 import fcntl
@@ -86,6 +88,7 @@ OFF = os.environ.get("MAESTRO_REORCH") == "0"
 LESSONS_ON = os.environ.get("MAESTRO_LESSONS", "1") != "0"
 STALL_SECONDS = float(os.environ.get("MAESTRO_STALL_SECONDS", "600"))
 REPORT_GRACE = float(os.environ.get("MAESTRO_REPORT_GRACE", "5"))
+LATE_REPORT = float(os.environ.get("MAESTRO_LATE_REPORT_SECONDS", "90"))
 PEER_WINDOW = 900            # another session's ledger this stale is not live
 LIVE = ("running", "spawning")
 ROOT = "root"
@@ -188,6 +191,16 @@ def delivery_findings(state, now):
         if "workflow-subagent" in (n.get("type"), n.get("name")):
             continue
         st = n.get("report_status")
+        if st == "queued":
+            waited = now - float(n.get("queued_at") or now)
+            if waited >= LATE_REPORT:
+                out.append((
+                    f"report:{n.get('id')}:waiting",
+                    f"REPORT WAITING — {who(n)} finished {int(waited / 60)} min ago. Its "
+                    f"report is queued behind your current turn and will arrive in full "
+                    f"when this turn ends. Digest now so you can use it; do not ask it "
+                    f"to resend.\n{read_report(n)}"))
+            continue
         if st not in ("recovered", "missing"):
             continue
         # An agent interrupted mid-resend sends the report again a beat later.

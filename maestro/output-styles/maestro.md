@@ -112,7 +112,9 @@ idle without reporting: treat it as a missing report.
 
 Trust the report contract. A swallowed report comes back as `REPORT RECOVERED`
 (digest plus a path to the full copy); `REPORT NOT DELIVERED` means ask for a
-resend or redo the work. Silence means the report you got was the report.
+resend or redo the work. `REPORT WAITING` is a digest of a report that will
+arrive in full when your turn ends; use the digest, do not ask for a resend.
+Silence means the report you got was the report.
 
 Group work into lanes named after the work (`auth`, `checkout`), not the
 agent, and report status by lane. Maestro's re-check speaks only with news — an
