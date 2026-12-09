@@ -56,12 +56,20 @@ m = re.search(r'"options": \[(.*?)\],\s*"blocking"', lraw, re.S)
 labels = re.findall(r'"label": "([^"]+)"', m.group(1)) if m else []
 check("lesson review question has at most 4 options", 0 < len(labels) <= 4, str(labels))
 check("lesson review question has no Edit then approve option", "Edit then approve" not in labels)
-check("lesson review options keep Approve, Reject, Not a lesson, Tweak maestro",
-      labels == ["Approve", "Reject", "Not a lesson", "Tweak maestro"], str(labels))
+check("lesson review options put the one that writes a rule last",
+      labels == ["Not a lesson", "Reject", "Tweak maestro", "Approve"], str(labels))
+check("lessons says why Approve is last",
+      "the option that writes a rule is last, so a reflex Enter never approves" in lessons)
+bullets = [lessons.find(f"- **{b}** →") for b in ("Not a lesson", "Reject", "Tweak maestro", "Approve")]
+check("the review bullets follow the option order", 0 <= bullets[0] < bullets[1] < bullets[2] < bullets[3],
+      str(bullets))
+q = re.search(r'\{"question": "([^"]*)"', lraw)
+check("the example question invites a typed edit", bool(q) and "(or type your edit)" in q.group(1),
+      q.group(1) if q else "no question")
 check("a typed answer is the edit", "typed answer" in lessons or "type your edit" in lessons)
 check("lessons does not call plain /maestro:lessons an idle point", "a plain `/maestro:lessons`" not in lessons)
 check("no-write option comes first in publish/trust/repair/consolidation",
-      all(norm(a).find(x) < norm(a).find(y) for a, x, y in [
+      all(0 <= norm(a).find(x) < norm(a).find(y) for a, x, y in [
           (lraw, "**Do not publish**", "**Publish**"),
           (lraw, "**Leave untrusted**", "**Trust**"),
           (lraw, "**Leave as is**", "**Remove**"),
@@ -69,6 +77,10 @@ check("no-write option comes first in publish/trust/repair/consolidation",
 brain = norm((CMD/"brainstorm.md").read_text())
 check("brainstorm asks which approach after the caveats",
       0 <= brain.find("harder than it looks") < brain.find("ask which approach"))
+check("brainstorm does not claim nothing is ever in flight",
+      "nothing is in flight while brainstorming" not in brain)
+check("brainstorm uses the dialog only when no agents are in flight, else the printed form",
+      "when no agents are in flight" in brain and "if a scout is still out" in brain)
 orch = norm((CMD/"orchestrate.md").read_text())
 check("orchestrate step 5 lists the decisions in the plan", "as numbered options with your pick marked" in orch)
 check("orchestrate asks the decisions after the whole score",
@@ -76,6 +88,24 @@ check("orchestrate asks the decisions after the whole score",
 check("orchestrate falls back to the printed form when busy", "If agents are in flight, use the printed form" in orch)
 sweep = norm((REPO/"maestro"/"skills"/"sweep"/"SKILL.md").read_text())
 check("sweep intake asks through the dialog", "AskUserQuestion" in sweep)
+
+# -- final fix wave: a hook cannot start a turn ------------------------------
+readme = norm((REPO/"README.md").read_text())
+CONTINUE_HERE = ("Type `/clear`, then send any message (for example `go`). The fresh session "
+                 "reads the handoff as soon as you do. This works for the next 15 minutes, in "
+                 "this terminal only.")
+check("Continue here says to send a message after /clear", CONTINUE_HERE in handoff)
+for where, text in (("handoff.md", handoff), ("the style", style), ("README", readme)):
+    check(f"{where} never promises the handoff starts by itself after /clear",
+          all(s not in text for s in ("picks up the handoff by itself", "picks the handoff up by itself",
+                                      "picks it up by itself")))
+tab = handoff[handoff.find("**Continue in a new tab**"):handoff.find("**Continue here**")]
+check("Continue in a new tab: by itself in Warp, press Enter in Ghostty",
+      "Warp" in tab and "by itself" in tab and "Ghostty" in tab and "press Enter" in tab, tab)
+check("the style says /clear needs a message to start", "then any message" in style)
+check("README says /clear needs a message to start", "then send any message" in readme)
+check("style section 1 names whichever handoff was read",
+      "Whichever handoff you read: its `Decisions` are settled" in style)
 
 print()
 if FAILURES:

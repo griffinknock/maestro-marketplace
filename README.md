@@ -24,7 +24,7 @@ What Maestro does about each:
 | Missing reports | Keeps the best report each agent produced, recovers it from the agent's own transcript when needed, and hands the conductor a digest plus a pointer. If nothing is recoverable it says `REPORT NOT DELIVERED` |
 | Repeated failures | A re-check speaks only with news: a stalled agent, the same agent type failing twice, two live agents on one file, and depth 5. Each finding lands once, on the conductor's next turn, so it can re-plan |
 | Unchecked claims | An `adversary` agent whose job is to refute a claim before anyone trusts it, and an opus `surgeon` for work a builder has already failed twice |
-| Context pile-up | Per-agent token accounting, and `/handoff`, which writes a validated `HANDOFF.md` at a phase boundary so the next session starts clean |
+| Context pile-up | Per-agent token accounting, and `/handoff`, which writes a validated handoff owned by the session at a phase boundary and asks how to continue, so the next session starts clean |
 
 Everything below is the technical reference.
 
@@ -166,7 +166,7 @@ reliably than a Claude model does.
 | Board | `http://127.0.0.1:7717` — fan-out DAG, lanes, worktrees, screenshots |
 | Ledger | `.claude/maestro/<session>/{events.jsonl,state.json}`, one per session, pinned where the conductor starts (its project root, or its own worktree if it runs in one); every subagent's hooks, worktree builders included, land there via `~/.claude/maestro/sessions/<session>` |
 | Token accounting | Per-agent and conductor spend from the transcripts, on the board and lanes |
-| Phase-boundary handoffs | `/handoff` writes a validated `HANDOFF.md`, then the session is cleared |
+| Phase-boundary handoffs | `/handoff` writes a validated handoff for this session (`.claude/maestro/handoffs/<session>.md`), then asks how to continue: a new tab, or `/clear` here and any message |
 | Re-check | Speaks only with news — an undelivered report, a silent agent, a repeated failure, a file collision, depth 5. Re-delivers swallowed reports as digest + pointer |
 | Mailbox prune | Drops stale teammate idle pings before the conductor is ever woken by them |
 | Sleep assertion | Holds `caffeinate` while agents are in flight |
@@ -210,7 +210,7 @@ in the token accounting.
 | Command | Does |
 |---|---|
 | `/orchestrate <task>` | Plans waves — agent, model, worktree, dependencies, cost — then stops and asks |
-| `/brainstorm <topic>` | No code, no edits. Prior-art recon (web + repo), then one numbered question per message, then alternatives with trade-offs, ending in an `/orchestrate` score |
+| `/brainstorm <topic>` | No code, no edits. Prior-art recon (web + repo), then one question per message (a dialog when no agents are in flight, the printed form while a scout is out), then alternatives with trade-offs, ending in an `/orchestrate` score |
 | `/handoff [note]` | Closes a conductor session at a phase boundary: updates `PLAN.md`, writes the handoff, validates it with `handoff_check.py`, then asks how to continue — a new tab, `/clear` here, or not yet |
 | `/board` | Starts the board, returns the link. `--lan` also binds to the network |
 | `/tree` | Prints the tree, waves, worktrees and a mermaid diagram as text |
@@ -283,8 +283,9 @@ to rename.
 `+ New orchestration` spawns a real terminal tab in the right directory with
 `claude` running.
 
-- **Warp** (default): writes `~/.warp/tab_configs/maestro-<slug>.toml` and opens
-  `warp://tab_config/<slug>`. Passes the prompt as an argument, so it **submits**.
+- **Warp** (default): writes `~/.warp/tab_configs/maestro-<slug>.toml`
+  (`$MAESTRO_WARP_TAB_CONFIGS`) and opens `warp://tab_config/<slug>`. Passes
+  the prompt as an argument, so it **submits**.
 - **Ghostty** (fallback, used if Warp is absent): AppleScript. Uses `initial
   input`, so the prompt is **typed but not sent**. Needs macOS Automation
   permission, granted on first use.
@@ -365,7 +366,11 @@ context, so the budget is **silence, unless there is a finding**.
 - **A report waiting behind your turn.** A teammate's or background agent's
   report is queued until the conductor's turn ends. After
   `MAESTRO_LATE_REPORT_SECONDS` the re-check hands over a `REPORT WAITING`
-  digest so you can use it now.
+  digest so you can use it now. The ledger also hooks `UserPromptSubmit`:
+  your next message hands queued reports over, so one queued behind a turn
+  you interrupted with Esc is not announced again. It prints nothing on that
+  event and logs only the first 200 characters of the prompt. A report still
+  queued when the session ends comes back as `REPORT RECOVERED` on resume.
 - **A stalled agent.** An agent with no sign of life for `MAESTRO_STALL_SECONDS`
   (default `600`, ten minutes): no tool call and no write to its own
   transcript. A write to the transcript counts as life, so a long-running
@@ -531,23 +536,32 @@ id) — goal, decisions with one-line rationale, world state, open questions,
 next actions — and validates it:
 
 ```bash
-python3 maestro/scripts/handoff_check.py
+python3 maestro/scripts/handoff_check.py .claude/maestro/handoffs/<session>.md
 ```
+
+With no path it checks `.claude/maestro/HANDOFF.md` under the current
+directory. Paths in a handoff resolve against its workspace, whatever
+directory the check runs from.
 
 The validator is what makes the handoff trustworthy blind: required sections,
 a 120-line cap, no fenced block over 20 lines (pointers, not payloads), every
 backticked path resolved on disk, every `branch:` resolved in git, every
 `worktree:` a real directory. The conductor iterates until `HANDOFF PASS`,
 marks the handoff ready, then asks how to continue: **Continue in a new tab**
-(a tab opens and picks the handoff up by itself), **Continue here** (type
-`/clear`), or **Not yet**. The next conductor reads the handoff before its
-opening Score and starts from `Next`. `.claude/maestro/HANDOFF.md` is a copy of
-the latest one, kept for resuming by hand.
+(a tab opens with a prompt naming the handoff; in Warp it starts by itself, in
+Ghostty the prompt is typed for you and you press Enter), **Continue here**
+(type `/clear`, then send any message, for example `go`; the fresh session
+reads the handoff as soon as you do), or **Not yet**. The next conductor reads
+the handoff before its opening Score and starts from `Next`.
+`.claude/maestro/HANDOFF.md` is a copy of the latest one, kept for resuming by
+hand.
 
 A handoff is claimed once. It goes to a session launched to continue it, or to
 the same terminal after `/clear` within 15 minutes of choosing **Continue
 here**. It never goes to a session someone simply opens, and a handoff written
-before this change is never injected.
+before this change is never injected. A launch writes its own Warp tab config
+(`maestro-handoff-<session>.toml`), removed once the handoff is claimed; a
+launch tab reopened anyway is told the handoff was already continued.
 
 A handoff beats `/compact`: compaction is one uncontrolled summarization at
 the session's largest context size, and what it keeps is not up to you.
@@ -767,6 +781,9 @@ so one orphaned by a deleted session dir dies on its own.
 | `MAESTRO_PORT` | `7717` | Board port |
 | `MAESTRO_LAN` | off | `1` binds the board to all interfaces |
 | `MAESTRO_TERMINAL` | auto | `warp` or `ghostty` |
+| `MAESTRO_WARP_TAB_CONFIGS` | `~/.warp/tab_configs` | Where Warp tab configs are written (and a claimed handoff's launch config removed) |
+| `MAESTRO_HANDOFF` | unset | Set by Maestro itself on a tab `/handoff` launches: the id of the handoff that session continues |
+| `MAESTRO_CLAUDE_PID` | unset | Set by Maestro itself, in its tests: the Claude Code pid to record instead of walking up the process tree |
 | `MAESTRO_DEBUG` | off | `1` sends hook errors to stderr |
 | `MAESTRO_QUIET` | off | `1` suppresses every alert channel except the board |
 | `MAESTRO_SOUND` | `Submarine` | macOS notification sound |
@@ -805,7 +822,8 @@ so one orphaned by a deleted session dir dies on its own.
 .claude/maestro/
   current                  pointer to the newest session dir
   <session-id>/
-    events.jsonl           every hook payload, appended
+    events.jsonl           every hook payload, appended (of a prompt you
+                           send, only its first 200 characters)
     state.json             the reconstructed agent tree; each finished node
                            keeps the tail of the agent's best report (`result`),
                            its `report_status` (`delivered`,
@@ -862,8 +880,8 @@ you want repo-scoped lessons shared with the team.
   conductor's turn open, so mid-wave questions are printed with the `✋` list
   and the board card, and you answer by typing.
 - **"Continue here" needs Maestro to identify the running Claude process.**
-  Where it cannot (Claude Code running as `node`), the command refuses and the
-  conductor gives you the by-hand line instead.
+  Where it cannot (a Claude Code process not named `claude`), the command
+  refuses and the conductor gives you the by-hand line instead.
 - A lane keeps the description it was dispatched with; its latest command shows
   as its `activity`.
 - Parent linkage depends on worktree naming — see *How the tree is built*.

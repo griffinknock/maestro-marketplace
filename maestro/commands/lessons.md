@@ -184,19 +184,46 @@ refuses — run the dry run again and re-ask.
    printed ✋ format from the output style. The question carries the printed
    block **verbatim** — the user approves bytes, not a summary — and **no
    option is pre-marked as the pick**; the options go in exactly this order,
-   four at most (the dialog takes no more). There is no "Edit then approve"
-   option: if the user types their own answer instead of choosing (the
-   dialog's free-text entry, or a typed reply to the printed form), treat it
-   as the edit (tell them they can type their edit):
+   four at most (the dialog takes no more): **Not a lesson**, **Reject**,
+   **Tweak maestro**, **Approve** — the option that writes a rule is last, so a
+   reflex Enter never approves. There is no "Edit then approve" option: if the
+   user types their own answer instead of choosing (the dialog's free-text
+   entry, or a typed reply to the printed form), treat it as the edit (tell
+   them they can type their edit):
 
    ```json
-   {"question": "Accept this lesson exactly as it will be written?\n<the printed block, verbatim>",
+   {"question": "Accept this lesson exactly as it will be written (or type your edit)?\n<the printed block, verbatim>",
     "why": "standing rule for every future session",
-    "options": [{"label": "Approve"}, {"label": "Reject"},
-                {"label": "Not a lesson"}, {"label": "Tweak maestro"}],
+    "options": [{"label": "Not a lesson"}, {"label": "Reject"},
+                {"label": "Tweak maestro"}, {"label": "Approve"}],
     "blocking": true}
    ```
 
+   - **Not a lesson** → mark every candidate in the group:
+     ```bash
+     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" mark <id> --status not-a-lesson
+     ```
+   - **Reject** →
+     ```bash
+     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" reject --key "<key>" --rule "<drafted rule text>"
+     ```
+     The key for a finding is its fingerprint kind (e.g. `stall`,
+     `delivery:missing`). A correction has no fingerprint: use the `key`
+     column `candidates` prints for it — `correction:<16 hex>`, the sha256
+     of its normalized text (control characters stripped, whitespace
+     collapsed, lowercased). Then mark every candidate in the group reviewed:
+     ```bash
+     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" mark <id> --status reviewed
+     ```
+   - **Tweak maestro** → one line on what to change in Maestro and the
+     evidence, then:
+     ```bash
+     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" tweak \
+       --note "<what to change, and why>" --candidates <comma-separated ids> --session <session-id>
+     ```
+     It appends an unchecked item to the tweak file `status` names and takes
+     the candidates out of the queue. A session in `maestro-marketplace`
+     works that list. A tweak writes no rule, so it needs no approval ritual.
    - **Approve** → run it with exactly the previewed arguments, bound to the
      sha the preview printed:
      ```bash
@@ -210,31 +237,6 @@ refuses — run the dry run again and re-ask.
      the same text.
    - **A typed answer (the edit)** → take the edit, preview the new block, and ask
      again. Accept only on a yes to the edited block.
-   - **Reject** →
-     ```bash
-     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" reject --key "<key>" --rule "<drafted rule text>"
-     ```
-     The key for a finding is its fingerprint kind (e.g. `stall`,
-     `delivery:missing`). A correction has no fingerprint: use the `key`
-     column `candidates` prints for it — `correction:<16 hex>`, the sha256
-     of its normalized text (control characters stripped, whitespace
-     collapsed, lowercased). Then mark every candidate in the group reviewed:
-     ```bash
-     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" mark <id> --status reviewed
-     ```
-   - **Not a lesson** → mark every candidate in the group:
-     ```bash
-     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" mark <id> --status not-a-lesson
-     ```
-   - **Tweak maestro** → one line on what to change in Maestro and the
-     evidence, then:
-     ```bash
-     python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" tweak \
-       --note "<what to change, and why>" --candidates <comma-separated ids> --session <session-id>
-     ```
-     It appends an unchecked item to the tweak file `status` names and takes
-     the candidates out of the queue. A session in `maestro-marketplace`
-     works that list. A tweak writes no rule, so it needs no approval ritual.
 
    Delete `question.json` the moment each one is answered.
 

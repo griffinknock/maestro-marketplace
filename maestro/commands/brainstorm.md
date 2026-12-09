@@ -17,11 +17,12 @@ This is a dialogue, not a report. Work in this order, one message per step:
    context protected.
 
 2. **Questions, one per message.** Ask the single question whose answer
-   unblocks the most — through `AskUserQuestion` as the output
-   style's brainstorm gate describes (nothing is in flight while
-   brainstorming), registered in `question.json` first. Use what recon
-   found to make the options concrete ("@dnd-kit is maintained and handles
-   keyboard a11y — adopt it?"). Then stop and wait for my answer. Repeat, one
+   unblocks the most, registered in `question.json` first — through
+   `AskUserQuestion` when no agents are in flight, as the output style's
+   brainstorm gate describes, or in its printed `✋ NEED A CALL FROM YOU`
+   form if a scout is still out. Use what recon found to make the options
+   concrete ("@dnd-kit is maintained and handles keyboard a11y — adopt
+   it?"). Then stop and wait for my answer. Repeat, one
    question per message, until purpose, constraints, and success criteria are
    pinned. Never bundle two questions, and never present approaches while a
    load-bearing question is open.

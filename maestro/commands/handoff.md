@@ -86,16 +86,20 @@ and points at the right places. That is what you produce now.
 
    - **Continue in a new tab** — run
      `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/handoff.py" launch --session "$CLAUDE_CODE_SESSION_ID"`.
-     The new session picks the handoff up by itself. Say this tab can be
-     closed. If it fails (a non-zero exit, or `"ok": false` in its output),
-     show the error and offer the other two options.
+     Say which terminal it opened (the `terminal` field of its output): in
+     Warp the new tab starts from the handoff by itself; in Ghostty its
+     prompt is typed for the user to read, and they press Enter to send it.
+     Say this tab can be closed. If it fails (a non-zero exit, or
+     `"ok": false` in its output), show the error and offer the other two
+     options.
    - **Continue here** — run
      `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/handoff.py" claim-here --session "$CLAUDE_CODE_SESSION_ID"`,
-     then print only this, and stop: "Type `/clear`. The fresh session picks
-     up the handoff by itself. This works for the next 15 minutes, in this
-     terminal only." If that command refuses, tell the user to type `/clear`
-     and then send: `Read <path> and continue from it.` (with the real
-     handoff path filled in).
+     then print only this, and stop: "Type `/clear`, then send any message
+     (for example `go`). The fresh session reads the handoff as soon as you
+     do. This works for the next 15 minutes, in this terminal only." If that
+     command refuses, tell the user to type `/clear` and then send:
+     `Read <path> and continue from it.` (with the real handoff path filled
+     in).
    - **Not yet** — say where the handoff is and that
      `Read <path> and continue from it.` resumes it by hand in any session.
 
