@@ -63,7 +63,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" publish <id> --preview
 
 Show the user the printed block verbatim in a fenced block, then ask with
 `AskUserQuestion` (or the printed form if agents are in flight) — options
-**Publish** and **Do not publish**, no default pick, no "(Recommended)". Only
+**Do not publish** (first, so a reflex Enter writes nothing) and **Publish**, no default pick, no "(Recommended)". Only
 on their yes to that block:
 
 ```bash
@@ -88,7 +88,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/lessons.py" untrusted
 For each entry, show the user the printed block **verbatim** in a fenced
 block (every line, including any `Supersedes:`), then ask with
 `AskUserQuestion` (or the printed form if agents are in flight) — one entry
-per question, options **Trust** and **Leave untrusted**, no default pick, no
+per question, options **Leave untrusted** (first, so a reflex Enter writes nothing) and **Trust**, no default pick, no
 "(Recommended)". Only on their yes to that entry:
 
 ```bash
@@ -117,8 +117,8 @@ the reason and stop. In particular, an **approved lesson that is missing**
 its approval: the ledger holds only a sha, so the text must be restored
 from where it still exists (e.g. `git reflog` in the store) — tell the user.
 Show it verbatim in a fenced block, then ask with `AskUserQuestion` (or the
-printed form if agents are in flight) — options **Remove** and **Leave as
-is**, no default pick, no "(Recommended)". Only on their explicit yes to that
+printed form if agents are in flight) — options **Leave as
+is** (first, so a reflex Enter writes nothing) and **Remove**, no default pick, no "(Recommended)". Only on their explicit yes to that
 exact removal:
 
 ```bash
@@ -180,17 +180,20 @@ refuses — run the dry run again and re-ask.
 
    Show the printed block verbatim in a fenced block first. Register the
    question, then ask with `AskUserQuestion` when no agents are in flight
-   (handoff and a plain `/maestro:lessons` are such cases), otherwise in the
+   (a handoff is such a case), otherwise in the
    printed ✋ format from the output style. The question carries the printed
    block **verbatim** — the user approves bytes, not a summary — and **no
-   option is pre-marked as the pick**; the options go in exactly this order:
+   option is pre-marked as the pick**; the options go in exactly this order,
+   four at most (the dialog takes no more). There is no "Edit then approve"
+   option: if the user types their own answer instead of choosing (the
+   dialog's free-text entry, or a typed reply to the printed form), treat it
+   as the edit (tell them they can type their edit):
 
    ```json
    {"question": "Accept this lesson exactly as it will be written?\n<the printed block, verbatim>",
     "why": "standing rule for every future session",
-    "options": [{"label": "Approve"}, {"label": "Edit then approve"},
-                {"label": "Reject"}, {"label": "Not a lesson"},
-                {"label": "Tweak maestro"}],
+    "options": [{"label": "Approve"}, {"label": "Reject"},
+                {"label": "Not a lesson"}, {"label": "Tweak maestro"}],
     "blocking": true}
    ```
 
@@ -205,7 +208,7 @@ refuses — run the dry run again and re-ask.
      again and re-ask. On `LESSONS FAIL`, show the reasons and fix the draft
      — the fixed draft is a new text, so preview and ask again; never retry
      the same text.
-   - **Edit then approve** → take the edit, preview the new block, and ask
+   - **A typed answer (the edit)** → take the edit, preview the new block, and ask
      again. Accept only on a yes to the edited block.
    - **Reject** →
      ```bash
@@ -252,8 +255,8 @@ refuses — run the dry run again and re-ask.
    ```
 
    Show the diff in a fenced block as above, then ask with `AskUserQuestion`
-   (or the printed form if agents are in flight) — options **Apply** and
-   **Do not apply**, no default pick, no "(Recommended)". Apply only on the
+   (or the printed form if agents are in flight) — options **Do not apply**
+   (first, so a reflex Enter writes nothing) and **Apply**, no default pick, no "(Recommended)". Apply only on the
    user's explicit yes to that diff, with one `accept` per new entry, bound to
    the preview's sha:
 

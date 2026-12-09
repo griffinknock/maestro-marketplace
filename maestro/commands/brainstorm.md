@@ -32,10 +32,11 @@ This is a dialogue, not a report. Work in this order, one message per step:
    is good at, what it costs, what it makes hard later, and what would have to
    be true for it to be the right call. "Adopt <library>" appears as an option
    whenever recon found a credible one. Say which you would pick and why, in
-   one sentence, then ask which approach with `AskUserQuestion`; then what
+   one sentence; then what
    would change your mind. Name the thing neither of
    us has thought about yet — the constraint, the existing code, the edge case
-   that makes this harder than it looks.
+   that makes this harder than it looks. Then ask which approach with
+   `AskUserQuestion`, your pick first.
 
 4. **Close into a score.** The moment I pick an approach, brainstorming is
    over: run the `/orchestrate` flow for the chosen option — waves, agents,

@@ -50,6 +50,33 @@ fm = re.match(r"---\n(.*?)\n---", handoff_raw, re.S)
 check("handoff description no longer hands over a /clear", bool(fm) and "hand the user the /clear" not in fm.group(1))
 check("handoff treats a failed launch by exit code too", "If it fails (a non-zero exit" in handoff)
 
+# -- fix round: dialog limits, ordering, and where the ask happens ----------
+lraw = (CMD/"lessons.md").read_text()
+m = re.search(r'"options": \[(.*?)\],\s*"blocking"', lraw, re.S)
+labels = re.findall(r'"label": "([^"]+)"', m.group(1)) if m else []
+check("lesson review question has at most 4 options", 0 < len(labels) <= 4, str(labels))
+check("lesson review question has no Edit then approve option", "Edit then approve" not in labels)
+check("lesson review options keep Approve, Reject, Not a lesson, Tweak maestro",
+      labels == ["Approve", "Reject", "Not a lesson", "Tweak maestro"], str(labels))
+check("a typed answer is the edit", "typed answer" in lessons or "type your edit" in lessons)
+check("lessons does not call plain /maestro:lessons an idle point", "a plain `/maestro:lessons`" not in lessons)
+check("no-write option comes first in publish/trust/repair/consolidation",
+      all(norm(a).find(x) < norm(a).find(y) for a, x, y in [
+          (lraw, "**Do not publish**", "**Publish**"),
+          (lraw, "**Leave untrusted**", "**Trust**"),
+          (lraw, "**Leave as is**", "**Remove**"),
+          (lraw, "**Do not apply**", "**Apply**")]))
+brain = norm((CMD/"brainstorm.md").read_text())
+check("brainstorm asks which approach after the caveats",
+      0 <= brain.find("harder than it looks") < brain.find("ask which approach"))
+orch = norm((CMD/"orchestrate.md").read_text())
+check("orchestrate step 5 lists the decisions in the plan", "as numbered options with your pick marked" in orch)
+check("orchestrate asks the decisions after the whole score",
+      "Once the whole score is printed, ask the decisions from step 5 through `AskUserQuestion`" in orch)
+check("orchestrate falls back to the printed form when busy", "If agents are in flight, use the printed form" in orch)
+sweep = norm((REPO/"maestro"/"skills"/"sweep"/"SKILL.md").read_text())
+check("sweep intake asks through the dialog", "AskUserQuestion" in sweep)
+
 print()
 if FAILURES:
     print(f"FAIL — {len(FAILURES)} check(s): " + "; ".join(FAILURES))

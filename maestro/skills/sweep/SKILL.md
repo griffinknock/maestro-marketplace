@@ -144,9 +144,10 @@ compaction.
    agent/model would actually execute one item, what "done" looks like for
    one. Nothing gets asked until recon lands.
 
-2. **One question per message**, in the ✋ format from the output style —
-   register `.claude/maestro/<session-id-prefix>/question.json` before you
-   print it, numbered options with your pick, then stop and wait. Pin these,
+2. **One question per message**, following the output style's brainstorm
+   gate — register `.claude/maestro/<session-id-prefix>/question.json`
+   first, then ask with `AskUserQuestion` when no agents are in flight, or in
+   the printed ✋ form otherwise, and wait. Pin these,
    in this order, before writing anything:
    - **Goal** — one line, what done looks like for the whole sweep.
    - **Item index** — how the index is produced (a scout enumerates it, or a
