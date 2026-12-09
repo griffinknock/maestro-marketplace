@@ -771,6 +771,35 @@ def late_report_case():
     check("TeammateIdle flips it to queued", c4.state()["nodes"][aid4].get("report_status") == "queued",
           c4.state()["nodes"][aid4].get("report_status"))
 
+    # Two queue periods for one long-lived teammate: the clock restarts.
+    c5 = Conductor(PLUGIN, workspace(), "late4444-0000-0000-0000-000000000000")
+    aid5 = teammate(c5, "scout-long")
+    c5.tool_call(); c5.finish(aid5, "scout-long")
+    age_queue(c5, aid5, 240); c5.tool_call()
+    check("cycle 1 announced once", len([m for m in c5.msgs if "REPORT WAITING" in m]) == 1, c5.msgs)
+    c5.fire(hook_event_name="Stop")
+    c5.tool_call()                                  # an ordinary tool call reopens the turn
+    c5.finish(aid5, "scout-long")
+    n5 = c5.state()["nodes"][aid5]
+    check("cycle 2 report is queued", n5.get("report_status") == "queued", n5.get("report_status"))
+    check("cycle 2 has a fresh queue clock", time.time() - float(n5.get("queued_at") or 0) < 10, n5.get("queued_at"))
+    c5.tool_call()
+    check("cycle 2 is quiet inside the grace period", len([m for m in c5.msgs if "REPORT WAITING" in m]) == 1, c5.msgs)
+    age_queue(c5, aid5, 120); c5.tool_call()
+    check("cycle 2 is announced too", len([m for m in c5.msgs if "REPORT WAITING" in m]) == 2, c5.msgs)
+
+    # An already-marked teammate's status is right as recorded: no flip.
+    c6 = Conductor(PLUGIN, workspace(), "late5555-0000-0000-0000-000000000000")
+    aid6 = teammate(c6, "scout-marked")
+    c6.fire(hook_event_name="Stop")
+    c6.finish(aid6, "scout-marked")
+    c6.tool_call()
+    c6.fire(hook_event_name="TeammateIdle", teammate_name="scout-marked",
+            agent_id=aid6, team_name="session-late")
+    check("an already-marked teammate does not flip to queued",
+          c6.state()["nodes"][aid6].get("report_status") == "delivered",
+          c6.state()["nodes"][aid6].get("report_status"))
+
 
 def main():
     tokens_case()

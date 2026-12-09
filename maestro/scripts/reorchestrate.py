@@ -195,7 +195,7 @@ def delivery_findings(state, now):
             waited = now - float(n.get("queued_at") or now)
             if waited >= LATE_REPORT:
                 out.append((
-                    f"report:{n.get('id')}:waiting",
+                    f"report:{n.get('id')}:waiting:{int(float(n.get('queued_at') or now))}",
                     f"REPORT WAITING — {who(n)} finished {int(waited / 60)} min ago. Its "
                     f"report is queued behind your current turn and will arrive in full "
                     f"when this turn ends. Digest now so you can use it; do not ask it "

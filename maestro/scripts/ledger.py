@@ -265,6 +265,7 @@ def mark_delivered(n, now, queued=False):
         n["queued_at"] = n.get("queued_at") or now
     else:
         n["report_status"] = "delivered"
+        n.pop("queued_at", None)
 
 
 def record_stop(n, payload, d, now, queued=False):
@@ -1393,13 +1394,14 @@ def apply(state, payload, d=None):
         # the moment the idle frame is written, so it is the earliest point at
         # which a stale one can be taken back out.
         who = payload.get("teammate_name")
+        fresh = str(payload.get("agent_id")) not in (state.get("teammates") or {})
         mark_teammate(state, payload.get("agent_id"), payload.get("team_name"))
         n = next((v for v in state["nodes"].values() if v.get("name") == who), None)
         if n:
             n["idle_at"] = now
             # The stop can precede the teammate mark: it was recorded delivered,
             # but the conductor's turn has not ended since.
-            if (n.get("report_status") == "delivered" and state.get("turn_open")
+            if (fresh and n.get("report_status") == "delivered" and state.get("turn_open")
                     and float(n.get("reported_at") or 0) > float(state.get("root_stop_at") or 0)):
                 n["report_status"] = "queued"
                 n["queued_at"] = n.get("reported_at")
@@ -1412,6 +1414,7 @@ def apply(state, payload, d=None):
         for v in state["nodes"].values():
             if v.get("report_status") == "queued":
                 v["report_status"] = "delivered"
+                v.pop("queued_at", None)
         # The conductor's own spend, from its own transcript. Sidechain
         # records are skipped — each subagent is counted from its own file.
         record_usage(state["nodes"][ROOT], payload.get("transcript_path"),
