@@ -132,8 +132,20 @@ legacy_ws = workspace()
 (legacy_ws / ".claude" / "maestro" / "HANDOFF.md").write_text("# old handoff\n")
 check("a handoff from before this change is never injected",
       pickup(N, "startup") == "" and pickup(N, "clear", MAESTRO_CLAUDE_PID="1") == "")
+start(F)      # a ledger exists, but nothing was ever made ready
+r = run("claim-here", "--session", F, env={"MAESTRO_CLAUDE_PID": "8484"})
 check("claim-here without a ready record refuses",
-      run("claim-here", "--session", F).returncode == 2)
+      r.returncode == 2 and "no ready handoff" in r.stderr, r.stderr)
+
+# pickup fails open when its imports are unavailable (handoff.py alone in a dir)
+lone = Path(tempfile.mkdtemp(prefix="maestro-handoff-lone-"))
+(lone / "handoff.py").write_text(HANDOFF.read_text())
+r = subprocess.run([sys.executable, str(lone / "handoff.py"), "pickup"],
+                   input=json.dumps({"session_id": N, "source": "startup"}),
+                   capture_output=True, text=True,
+                   env={**ENV, "MAESTRO_HANDOFF": "aaaa0000"})
+check("pickup fails open when ledger cannot be imported",
+      r.returncode == 0 and r.stdout == "", f"rc={r.returncode} err={r.stderr[-200:]}")
 
 print()
 if FAILURES:

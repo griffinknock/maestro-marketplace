@@ -26,8 +26,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ledger  # noqa: E402
-import proc    # noqa: E402
+try:
+    import ledger
+    import proc
+    IMPORT_ERROR = None
+except Exception as _e:       # pickup is a hook and must fail open; see main()
+    ledger = proc = None
+    IMPORT_ERROR = _e
 
 CLAIM_TTL = 900
 
@@ -183,6 +188,14 @@ def main(argv=None):
         sub.add_parser(name).add_argument("--session", required=True)
     sub.add_parser("pickup")
     args = ap.parse_args(argv)
+
+    if IMPORT_ERROR is not None:
+        if args.cmd == "pickup":
+            if os.environ.get("MAESTRO_DEBUG"):
+                print(f"handoff pickup: {IMPORT_ERROR}", file=sys.stderr)
+            return 0
+        print(f"handoff.py cannot start: {IMPORT_ERROR}", file=sys.stderr)
+        return 1
 
     if args.cmd == "pickup":
         try:
