@@ -858,6 +858,89 @@ def late_report_case():
           c8.state()["nodes"][aid8].get("report_status") == "delivered",
           c8.state()["nodes"][aid8].get("report_status"))
 
+    # The user pressed Esc mid-turn: no Stop fires, so the turn still looks open.
+    c9 = Conductor(PLUGIN, workspace(), "late8888-0000-0000-0000-000000000000")
+    aid9 = teammate(c9, "scout-esc")
+    c9.tool_call()                                  # mid-turn, then Esc: no Stop
+    c9.finish(aid9, "scout-esc")
+    check("interrupt: a report landing after Esc is first recorded queued",
+          c9.state()["nodes"][aid9].get("report_status") == "queued",
+          c9.state()["nodes"][aid9].get("report_status"))
+    c9.fire(hook_event_name="UserPromptSubmit", prompt="carry on")
+    n9 = c9.state()["nodes"][aid9]
+    check("interrupt: the user's next prompt hands it over (delivered)",
+          n9.get("report_status") == "delivered" and "queued_at" not in n9, n9.get("report_status"))
+    check("interrupt: and opens the new turn", c9.state().get("turn_open") is True)
+    c9.tool_call(); age_queue(c9, aid9, 120); c9.tool_call()
+    check("interrupt: no redundant REPORT WAITING",
+          not [m for m in c9.msgs if "REPORT WAITING" in m], c9.msgs)
+
+    # A prompt that handed a report over also closes the flip window.
+    c11 = Conductor(PLUGIN, workspace(), "lateaaaa-0000-0000-0000-000000000000")
+    ids11 = c11.dispatch(1, names=["scout-preflip"])
+    aid11 = ids11["scout-preflip"]
+    c11.tool_call(); c11.finish(aid11, "scout-preflip")
+    time.sleep(0.05)
+    c11.fire(hook_event_name="UserPromptSubmit", prompt="next")
+    c11.fire(hook_event_name="TeammateIdle", teammate_name="scout-preflip",
+             agent_id=aid11, team_name="session-late")
+    check("a report handed over by a prompt is not flipped back to queued",
+          c11.state()["nodes"][aid11].get("report_status") == "delivered",
+          c11.state()["nodes"][aid11].get("report_status"))
+
+    # Quit with a report still queued, then resume.
+    c10 = Conductor(PLUGIN, workspace(), "late9999-0000-0000-0000-000000000000")
+    c10.fire(hook_event_name="SessionStart", source="startup")
+    aid10 = teammate(c10, "scout-quit")
+    c10.tool_call(); c10.finish(aid10, "scout-quit")
+    check("resume: queued before the session ends",
+          c10.state()["nodes"][aid10].get("report_status") == "queued")
+    c10.fire(hook_event_name="SessionEnd")
+    n10 = c10.state()["nodes"][aid10]
+    check("resume: SessionEnd turns a queued report into recovered",
+          n10.get("report_status") == "recovered" and "queued_at" not in n10,
+          (n10.get("report_status"), n10.get("queued_at")))
+    c10.fire(hook_event_name="SessionStart", source="resume")
+    check("resume: the resumed session starts with no open turn",
+          c10.state().get("turn_open") is False, c10.state().get("turn_open"))
+    age_queue(c10, aid10, 120)                      # past the grace and the late-report wait
+    c10.tool_call()
+    recovered = [m for m in c10.msgs if "REPORT RECOVERED" in m and "scout-quit" in m]
+    check("resume: exactly one REPORT RECOVERED", len(recovered) == 1, c10.msgs)
+    check("resume: no REPORT WAITING", not [m for m in c10.msgs if "REPORT WAITING" in m], c10.msgs)
+
+
+def prompt_hook_case():
+    """ledger.py on UserPromptSubmit: silent on stdout (a prompt hook's stdout
+    joins the user's prompt), exit 0, and the prompt is not stored in full."""
+    print("\n  UserPromptSubmit is recorded silently")
+    ws = workspace()
+    c = Conductor(PLUGIN, ws, "prmt0000-0000-0000-0000-000000000000")
+    c.fire(hook_event_name="SessionStart", source="startup")
+    long_prompt = "please keep this private " * 400
+    for extra in ({}, {"agent_id": "a-teammate-1"}):
+        p = {"session_id": c.sid, "cwd": str(ws), "hook_event_name": "UserPromptSubmit",
+             "prompt": long_prompt, **extra}
+        r = subprocess.run([sys.executable, str(PLUGIN / "ledger.py")], input=json.dumps(p),
+                           capture_output=True, text=True, env=ENV)
+        who = "a subagent's" if extra else "the conductor's"
+        check(f"{who} prompt: nothing on stdout, exit 0",
+              r.stdout == "" and r.returncode == 0, (r.returncode, r.stdout[:200]))
+    lines = [json.loads(x) for x in (c.dir / "events.jsonl").read_text().splitlines()]
+    prompts = [x for x in lines if x.get("hook_event_name") == "UserPromptSubmit"]
+    check("both prompts were logged", len(prompts) == 2, len(prompts))
+    check("the events log keeps at most 200 characters of a prompt",
+          prompts and all(len(x.get("prompt") or "") <= 200 for x in prompts),
+          [len(x.get("prompt") or "") for x in prompts])
+    check("and never the whole prompt",
+          long_prompt not in (c.dir / "events.jsonl").read_text())
+    hooks = json.loads((PLUGIN.parent / "hooks" / "hooks.json").read_text())["hooks"]
+    cmds = [h["command"] for e in hooks.get("UserPromptSubmit", []) for h in e["hooks"]]
+    check("hooks.json wires ledger.py to UserPromptSubmit",
+          any("ledger.py" in x for x in cmds), cmds)
+    check("and only ledger.py (the re-check stays unwired)",
+          all("ledger.py" in x for x in cmds) and not any("reorchestrate" in x for x in cmds), cmds)
+
 
 def stale_flag_case():
     print("\n  finished and dead sessions do not ask for you")
@@ -930,6 +1013,7 @@ def main():
     scripts_dir_case()
     description_case()
     late_report_case()
+    prompt_hook_case()
     stale_flag_case()
     print("\n  " + ("PASS" if not FAILURES else f"FAIL ({len(FAILURES)})"))
     return 1 if FAILURES else 0

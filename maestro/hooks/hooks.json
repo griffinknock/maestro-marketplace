@@ -12,6 +12,10 @@
       { "matcher": "compact|resume", "hooks": [ { "type": "command", "timeout": 10,
         "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/sweep_state.py\" anchor" } ] }
     ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "timeout": 10,
+        "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/ledger.py\"" } ] }
+    ],
     "PreToolUse": [
       { "matcher": "*", "hooks": [ { "type": "command", "timeout": 10,
         "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/ledger.py\"" } ] }
