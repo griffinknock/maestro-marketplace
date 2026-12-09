@@ -520,6 +520,27 @@ def read_state(root):
     return s
 
 
+LOOPBACK = ("127.0.0.1", "::1")
+
+
+def post_allowed(headers, client_ip: str, port: int) -> bool:
+    """May this POST change anything? Only from loopback, only as JSON, and
+    only from the board's own origin or from no browser page at all (curl).
+
+    Loopback alone is not enough: any web page open in the user's browser can
+    POST to 127.0.0.1. A cross-origin page cannot send `application/json`
+    without a preflight this server never answers, and its `Origin` names it.
+    """
+    if client_ip not in LOOPBACK:
+        return False
+    ctype = (headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return False
+    origin = headers.get("Origin")
+    return origin is None or origin in (f"http://127.0.0.1:{port}",
+                                        f"http://localhost:{port}")
+
+
 class Handler(BaseHTTPRequestHandler):
     root = Path(".")
 
@@ -683,10 +704,13 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         # Everything below changes state on this machine. When the board is
         # served over --lan, only loopback may do it — a read-only dashboard on
-        # the Wi-Fi is fine, a remote "run this command" endpoint is not.
-        if self.client_address[0] not in ("127.0.0.1", "::1"):
+        # the Wi-Fi is fine, a remote "run this command" endpoint is not. And
+        # only the board's own page (or curl) may: see post_allowed.
+        if not post_allowed(self.headers, self.client_address[0],
+                            self.server.server_address[1]):
             return self._send(403, json.dumps(
-                {"ok": False, "error": "control actions are loopback-only"}))
+                {"ok": False, "error": "control actions are loopback-only, "
+                                       "same-origin JSON requests"}))
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or "{}")

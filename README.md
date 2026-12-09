@@ -290,8 +290,11 @@ to rename.
   permission, granted on first use.
 
 `POST /api/spawn` and `/api/meta` refuse any non-loopback client, so `--lan`
-gives other devices a read-only view. Spawn also rejects a repo outside the
-watched roots.
+gives other devices a read-only view. They also refuse anything but a JSON
+body (`Content-Type: application/json`) from the board's own page
+(`Origin: http://127.0.0.1:<port>` or `http://localhost:<port>`) or from no
+page at all (`curl`), so another site open in your browser cannot spawn a tab.
+Spawn also rejects a repo outside the watched roots.
 
 ### API
 
@@ -306,8 +309,8 @@ watched roots.
 | `GET /api/music[?a=]` | Spotify/Music transport; `a=next\|prev\|playpause` |
 | `GET /api/shot?p=` | A screenshot, path-checked against the watched roots |
 | `GET /api/net` | Bind address plus reachable tailnet/LAN URLs |
-| `POST /api/spawn` | `{repo,name,prompt,color,newWindow}` — loopback only |
-| `POST /api/meta` | `{id,name,color}` — loopback only |
+| `POST /api/spawn` | `{repo,name,prompt,color,newWindow}` — loopback, same-origin JSON only |
+| `POST /api/meta` | `{id,name,color}` — loopback, same-origin JSON only |
 
 ---
 

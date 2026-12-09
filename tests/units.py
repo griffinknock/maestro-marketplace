@@ -1070,6 +1070,85 @@ def stale_flag_case():
           "gamma" not in by_repo and {"alpha", "beta"} <= set(by_repo), sorted(by_repo))
 
 
+def post_guard_case():
+    """The board's POST endpoints answer only a same-origin JSON request from
+    loopback: any page open in the browser could otherwise POST /api/spawn."""
+    print("\n  the board refuses cross-origin and non-JSON POSTs")
+    sys.path.insert(0, str(PLUGIN))
+    import board
+    import threading
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+    from http.server import ThreadingHTTPServer
+
+    def hdrs(**kv):
+        m = Message()
+        for k, v in kv.items():
+            m[k.replace("_", "-")] = v
+        return m
+
+    allowed = getattr(board, "post_allowed", None)
+    if allowed is None:
+        check("board.post_allowed exists", False)
+        allowed = lambda *a: None
+    js = "application/json"
+    check("same-origin JSON is allowed",
+          allowed(hdrs(Content_Type=js, Origin="http://127.0.0.1:7717"), "127.0.0.1", 7717) is True)
+    check("localhost origin and a charset parameter are allowed",
+          allowed(hdrs(Content_Type="application/json; charset=utf-8",
+                       Origin="http://localhost:7717"), "::1", 7717) is True)
+    check("JSON with no Origin (curl) is allowed",
+          allowed(hdrs(Content_Type=js), "127.0.0.1", 7717) is True)
+    check("a foreign Origin is refused",
+          allowed(hdrs(Content_Type=js, Origin="https://evil.example"), "127.0.0.1", 7717) is False)
+    check("the board's origin on another port is refused",
+          allowed(hdrs(Content_Type=js, Origin="http://127.0.0.1:8080"), "127.0.0.1", 7717) is False)
+    check("Origin: null is refused",
+          allowed(hdrs(Content_Type=js, Origin="null"), "127.0.0.1", 7717) is False)
+    check("text/plain is refused", allowed(hdrs(Content_Type="text/plain"), "127.0.0.1", 7717) is False)
+    check("a form post is refused",
+          allowed(hdrs(Content_Type="application/x-www-form-urlencoded"), "127.0.0.1", 7717) is False
+          and allowed(hdrs(Content_Type="multipart/form-data; boundary=x"), "127.0.0.1", 7717) is False)
+    check("no Content-Type is refused", allowed(hdrs(), "127.0.0.1", 7717) is False)
+    check("a non-loopback client is refused",
+          allowed(hdrs(Content_Type=js, Origin="http://127.0.0.1:7717"), "192.168.1.20", 7717) is False)
+
+    # Through the real handler. /api/meta only: never POST /api/spawn in a test.
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), board.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def post(ctype=None, origin=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/meta", method="POST",
+                                     data=json.dumps({"id": "/nonexistent"}).encode())
+        if ctype:
+            req.add_header("Content-Type", ctype)
+        if origin:
+            req.add_header("Origin", origin)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    try:
+        st, body = post(js, f"http://127.0.0.1:{port}")
+        check("the dashboard's own request reaches the endpoint", st == 404, (st, body))
+        st, body = post(js)
+        check("a curl-style request reaches the endpoint", st == 404, (st, body))
+        st, body = post(js, "https://evil.example")
+        check("a foreign page gets 403 with the JSON error shape",
+              st == 403 and body.get("ok") is False and body.get("error"), (st, body))
+        st, body = post("text/plain", f"http://127.0.0.1:{port}")
+        check("a text/plain post gets 403", st == 403, (st, body))
+        st, body = post(None)
+        check("a form post (urllib's default type) gets 403", st == 403, (st, body))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def main():
     tokens_case()
     digest_case()
@@ -1099,6 +1178,7 @@ def main():
     late_report_case()
     prompt_hook_case()
     stale_flag_case()
+    post_guard_case()
     print("\n  " + ("PASS" if not FAILURES else f"FAIL ({len(FAILURES)})"))
     return 1 if FAILURES else 0
 
