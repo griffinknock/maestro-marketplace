@@ -193,8 +193,9 @@ session someone simply opens in the same project never picks one up, a
 handoff written before this change is never injected automatically, and two
 sessions handing off in one project must not overwrite each other. When a
 handoff is claimed, record which session continues which; the thread map
-needs it. The output style's existing "if `HANDOFF.md` exists, read it"
-stays for handoffs resumed by hand.
+needs it. Resuming by hand stays possible: `HANDOFF.md` holds the latest handoff and a
+session reads it when the user tells it to. The output style no longer reads
+it merely because the file exists, since it may belong to another session.
 
 **Fixes.**
 
