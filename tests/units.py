@@ -800,6 +800,33 @@ def late_report_case():
           c6.state()["nodes"][aid6].get("report_status") == "delivered",
           c6.state()["nodes"][aid6].get("report_status"))
 
+    # A repeat stop during the queue period must not leak the old clock.
+    c7 = Conductor(PLUGIN, workspace(), "late6666-0000-0000-0000-000000000000")
+    aid7 = teammate(c7, "scout-repeat")
+    c7.tool_call(); c7.finish(aid7, "scout-repeat")
+    age_queue(c7, aid7, 240); c7.tool_call()
+    check("repeat: cycle 1 announced once", len([m for m in c7.msgs if "REPORT WAITING" in m]) == 1, c7.msgs)
+    c7.finish(aid7, "scout-repeat", last="Report stands as sent.")
+    c7.fire(hook_event_name="Stop")
+    c7.tool_call()
+    c7.finish(aid7, "scout-repeat")
+    n7 = c7.state()["nodes"][aid7]
+    check("repeat: cycle 2 is queued", n7.get("report_status") == "queued", n7.get("report_status"))
+    check("repeat: cycle 2 has a fresh queue clock", time.time() - float(n7.get("queued_at") or 0) < 10, n7.get("queued_at"))
+    age_queue(c7, aid7, 120); c7.tool_call()
+    check("repeat: cycle 2 is announced", len([m for m in c7.msgs if "REPORT WAITING" in m]) == 2, c7.msgs)
+
+    # The flip guard also holds for a TeammateIdle without agent_id.
+    c8 = Conductor(PLUGIN, workspace(), "late7777-0000-0000-0000-000000000000")
+    aid8 = teammate(c8, "scout-noid")
+    c8.fire(hook_event_name="Stop")
+    c8.finish(aid8, "scout-noid")
+    c8.tool_call()
+    c8.fire(hook_event_name="TeammateIdle", teammate_name="scout-noid", team_name="session-late")
+    check("an agent_id-less TeammateIdle does not flip a marked teammate",
+          c8.state()["nodes"][aid8].get("report_status") == "delivered",
+          c8.state()["nodes"][aid8].get("report_status"))
+
 
 def main():
     tokens_case()

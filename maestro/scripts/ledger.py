@@ -261,8 +261,11 @@ def mark_delivered(n, now, queued=False):
     open: a teammate's or background agent's report reaches the conductor only
     when that turn ends, so until then it is queued, not delivered."""
     if queued:
+        # The clock starts on entering `queued`; repeat stops inside one
+        # queue period keep it.
+        if n.get("report_status") != "queued":
+            n["queued_at"] = now
         n["report_status"] = "queued"
-        n["queued_at"] = n.get("queued_at") or now
     else:
         n["report_status"] = "delivered"
         n.pop("queued_at", None)
@@ -1394,7 +1397,9 @@ def apply(state, payload, d=None):
         # the moment the idle frame is written, so it is the earliest point at
         # which a stale one can be taken back out.
         who = payload.get("teammate_name")
-        fresh = str(payload.get("agent_id")) not in (state.get("teammates") or {})
+        # "Just marked" needs an id to mark; an older payload without one marks nothing.
+        aid = payload.get("agent_id")
+        fresh = bool(aid) and str(aid) not in (state.get("teammates") or {})
         mark_teammate(state, payload.get("agent_id"), payload.get("team_name"))
         n = next((v for v in state["nodes"].values() if v.get("name") == who), None)
         if n:
