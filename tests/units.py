@@ -985,6 +985,90 @@ def stale_flag_case():
           board.open_question(qd, st, now, is_claude=lambda p: True) == '{"question": "?"}')
     check("an empty state passes through", board.served_state({"empty": True}, now) == {"empty": True})
 
+    # A hand-edited pid must not break the rail for every session.
+    for bad in ("abc", [1], {"pid": 1}, "4242"):
+        try:
+            got = board.session_live({**live, "pid": bad}, now, is_claude=lambda p: p in {4242})
+        except Exception as e:
+            got = f"raised {type(e).__name__}"
+        check(f"a malformed pid {bad!r} is not live", got is False, got)
+    for bad in ("abc", [1], {"pid": 1}):
+        try:
+            got = (proc._ps_parent_of(bad), proc.is_claude(bad))
+        except Exception as e:
+            got = f"raised {type(e).__name__}"
+        check(f"proc tolerates a non-integer pid {bad!r}", got == (None, False), got)
+    pids = proc.claude_pids() if hasattr(proc, "claude_pids") else None
+    check("claude_pids() is a set of ints", isinstance(pids, set) and all(
+        isinstance(p, int) for p in pids), pids)
+
+    # The rail: one ps snapshot per poll, never one per session.
+    c2 = Conductor(PLUGIN, ws, "flag1111-0000-0000-0000-000000000000")
+    c2.fire(hook_event_name="SessionStart", source="startup")
+    c2.fire(hook_event_name="Notification", notification_type="permission_prompt", message="x")
+    (c2.dir / "question.json").write_text('{"question": "?"}')
+    check("replayed sessions record the pid from MAESTRO_CLAUDE_PID",
+          c2.state().get("pid") == int(ENV["MAESTRO_CLAUDE_PID"]), c2.state().get("pid"))
+    spawned, asked = [], []
+    real_run = subprocess.run
+
+    def no_ps(*a, **k):
+        spawned.append(a)
+        raise OSError("no ps in this test")
+
+    subprocess.run = no_ps
+    try:
+        dead_row = board.summarise(ws, c2.dir, is_claude=lambda p: asked.append(p) or False)
+        live_row = board.summarise(ws, c2.dir, is_claude=lambda p: True)
+    finally:
+        subprocess.run = real_run
+    check("summarise asks the injected is_claude once per row", len(asked) == 1, asked)
+    check("and spawns no ps of its own", not spawned, spawned)
+    check("a dead session with an open question does not ask for you on the rail",
+          dead_row and dead_row["needsInput"] is False and dead_row["liveSession"] is False, dead_row)
+    check("a live one with the same question does",
+          live_row and live_row["needsInput"] is True and live_row["liveSession"] is True, live_row)
+
+    roots = Path(tempfile.mkdtemp(prefix="maestro-roots-"))
+    for name, sid in (("alpha", "flag2222-0000-0000-0000-000000000000"),
+                      ("beta", "flag3333-0000-0000-0000-000000000000")):
+        repo = roots / name
+        (repo / ".claude").mkdir(parents=True)
+        Conductor(PLUGIN, repo, sid).fire(hook_event_name="SessionStart", source="startup")
+    bad = roots / "beta" / ".claude" / "maestro" / "flag3333" / "state.json"
+    st = json.loads(bad.read_text())
+    st["pid"] = [1]                                  # hand-edited
+    bad.write_text(json.dumps(st))
+    mangled = roots / "gamma" / ".claude" / "maestro" / "flag4444"
+    mangled.mkdir(parents=True)
+    (mangled / "state.json").write_text('{"nodes": ["not", "a", "dict"]}')
+    snaps, real_pids, real_roots = [], getattr(proc, "claude_pids", None), os.environ.get("MAESTRO_ROOTS")
+    proc.claude_pids = lambda: snaps.append(1) or {int(ENV["MAESTRO_CLAUDE_PID"])}
+    os.environ["MAESTRO_ROOTS"] = str(roots / "none")
+    subprocess.run, spawned[:] = no_ps, []
+    try:
+        rows = board.all_orchestrations(roots)
+    except Exception as e:
+        rows = f"raised {type(e).__name__}: {e}"
+    finally:
+        subprocess.run = real_run
+        if real_pids is None:
+            del proc.claude_pids
+        else:
+            proc.claude_pids = real_pids
+        if real_roots is None:
+            os.environ.pop("MAESTRO_ROOTS", None)
+        else:
+            os.environ["MAESTRO_ROOTS"] = real_roots
+    by_repo = {Path(r["repo"]).name: r for r in rows} if isinstance(rows, list) else {}
+    check("all_orchestrations takes one claude_pids snapshot per call", snaps == [1], (snaps, rows))
+    check("and spawns no ps per session", not spawned, spawned)
+    check("the snapshot decides liveness", by_repo.get("alpha", {}).get("liveSession") is True, by_repo)
+    check("a ledger with a malformed pid is listed as not live, not an error",
+          by_repo.get("beta", {}).get("liveSession") is False, rows)
+    check("a ledger that cannot be summarised is skipped, the rest still listed",
+          "gamma" not in by_repo and {"alpha", "beta"} <= set(by_repo), sorted(by_repo))
+
 
 def main():
     tokens_case()

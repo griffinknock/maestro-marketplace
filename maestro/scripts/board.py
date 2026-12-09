@@ -197,13 +197,18 @@ def meta_of(d):
 def session_live(state, now, is_claude=proc.is_claude):
     """Is this session still running? An ended session is not; one with a
     recorded pid is live while that pid is still a claude process; an older
-    ledger with no pid counts as live for a day after its last event."""
-    if ((state.get("nodes") or {}).get("root") or {}).get("status") == "done":
+    ledger with no pid counts as live for a day after its last event. A
+    hand-edited pid that is not an integer is not live."""
+    root = (state.get("nodes") or {}).get("root")
+    if isinstance(root, dict) and root.get("status") == "done":
         return False
     pid = state.get("pid")
-    if pid:
+    if pid is not None:
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            return False
         return bool(is_claude(pid))
-    return now - (state.get("updated") or 0) <= 86400
+    updated = state.get("updated")
+    return isinstance(updated, (int, float)) and now - updated <= 86400
 
 
 def served_state(state, now, is_claude=proc.is_claude):
@@ -229,8 +234,10 @@ def open_question(d, state, now, is_claude=proc.is_claude):
         return None
 
 
-def summarise(repo, d):
-    """One rail item: what it is, who named it, and how it is doing."""
+def summarise(repo, d, is_claude=proc.is_claude):
+    """One rail item: what it is, who named it, and how it is doing.
+    `is_claude` decides liveness; the rail passes one built from a single
+    `ps` snapshot rather than paying a `ps` per session."""
     try:
         s = json.loads((d / "state.json").read_text())
     except (OSError, json.JSONDecodeError):
@@ -239,7 +246,7 @@ def summarise(repo, d):
     live = [n for n in nodes if n.get("status") in ("running", "spawning")]
     m = meta_of(d)
     q = (d / "question.json").is_file()
-    alive = session_live(s, time.time())
+    alive = session_live(s, time.time(), is_claude)
     return {
         "id": str(d), "repo": str(repo), "repoName": repo.name,
         "session": s.get("session_id"),
@@ -259,10 +266,16 @@ def summarise(repo, d):
 
 
 def all_orchestrations(extra=None):
+    # One process snapshot per poll: sessions killed without SessionEnd keep
+    # a pid forever, so a `ps` per session grows with every one of them.
+    snap = proc.claude_pids()
     out = []
     for repo in repos(extra):
         for d in sessions_in(repo):
-            row = summarise(repo, d)
+            try:
+                row = summarise(repo, d, is_claude=lambda p: p in snap)
+            except (AttributeError, TypeError, ValueError):
+                row = None          # a hand-edited ledger must not empty the rail
             if row:
                 out.append(row)
     out.sort(key=lambda r: (not r["needsInput"], -r["live"], -(r["updated"] or 0)))

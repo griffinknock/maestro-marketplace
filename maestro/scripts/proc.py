@@ -29,12 +29,30 @@ def _ps_parent_of(pid):
         if r.returncode != 0 or len(parts) != 2:
             return None
         return int(parts[0]), parts[1].strip()
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return None                 # TypeError: a pid that is a list or a dict
 
 
 def _is_claude_cmd(cmd):
     return os.path.basename((cmd or "").strip()) == "claude"
+
+
+def claude_pids():
+    """Every pid whose command basename is `claude`, from one `ps` snapshot;
+    an empty set on any failure. For checking many sessions at once."""
+    try:
+        r = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True,
+                           text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if r.returncode != 0:
+        return set()
+    out = set()
+    for line in r.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and _is_claude_cmd(parts[1]):
+            out.add(int(parts[0]))
+    return out
 
 
 def claude_pid(start=None, parent_of=None):
