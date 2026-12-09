@@ -23,6 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import proc
+
 # ── music ───────────────────────────────────────────────────────────────
 # AppleScript against whichever player is actually running. Silently absent on
 # anything but macOS, and never launches an app that is not already open.
@@ -192,6 +194,18 @@ def meta_of(d):
         return {}
 
 
+def session_live(state, now, is_claude=proc.is_claude):
+    """Is this session still running? An ended session is not; one with a
+    recorded pid is live while that pid is still a claude process; an older
+    ledger with no pid counts as live for a day after its last event."""
+    if ((state.get("nodes") or {}).get("root") or {}).get("status") == "done":
+        return False
+    pid = state.get("pid")
+    if pid:
+        return bool(is_claude(pid))
+    return now - (state.get("updated") or 0) <= 86400
+
+
 def summarise(repo, d):
     """One rail item: what it is, who named it, and how it is doing."""
     try:
@@ -202,6 +216,7 @@ def summarise(repo, d):
     live = [n for n in nodes if n.get("status") in ("running", "spawning")]
     m = meta_of(d)
     q = (d / "question.json").is_file()
+    alive = session_live(s, time.time())
     return {
         "id": str(d), "repo": str(repo), "repoName": repo.name,
         "session": s.get("session_id"),
@@ -213,7 +228,8 @@ def summarise(repo, d):
         "failed": sum(1 for n in nodes if n.get("status") == "failed"),
         "depth": max([n.get("depth", 0) for n in live], default=0),
         "lanes": len({n.get("lane") or n.get("id") for n in nodes}),
-        "needsInput": bool(s.get("needs_input")) or q,
+        "liveSession": alive,
+        "needsInput": alive and (bool(s.get("needs_input")) or q),
         "updated": s.get("updated") or (d / "state.json").stat().st_mtime,
         "conductor": (s.get("nodes") or {}).get("root", {}).get("status"),
     }

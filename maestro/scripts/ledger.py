@@ -1267,6 +1267,11 @@ def apply(state, payload, d=None):
     if ev == "SessionStart":
         state["nodes"][ROOT]["status"] = "running"
         state["nodes"][ROOT]["started"] = now
+        try:
+            from proc import claude_pid
+            state["pid"] = claude_pid()
+        except Exception:
+            state["pid"] = None
 
     elif ev == "PreToolUse":
         tool = payload.get("tool_name") or ""
@@ -1428,6 +1433,12 @@ def apply(state, payload, d=None):
     elif ev == "SessionEnd":
         state["nodes"][ROOT]["status"] = "done"
         state["nodes"][ROOT]["ended"] = now
+        state["needs_input"] = False
+        if d is not None:
+            try:
+                (Path(d) / "question.json").unlink()
+            except OSError:
+                pass
         for n in state["nodes"].values():
             if n["status"] == "running" and n["id"] != ROOT:
                 n["status"] = "orphaned"

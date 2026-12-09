@@ -1,0 +1,57 @@
+"""Process helpers: find the Claude Code process a hook runs under, and check
+that a recorded pid is still one. Used to tell live sessions from dead ones.
+
+Standard library only. No output and no side effects on import.
+"""
+import os
+import subprocess
+
+MAX_LEVELS = 12
+
+
+def _ps_parent_of(pid):
+    """(ppid, command) for `pid` itself, or None if it does not exist."""
+    try:
+        r = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(int(pid))],
+                           capture_output=True, text=True, timeout=5)
+        parts = r.stdout.strip().split(None, 1)
+        if r.returncode != 0 or len(parts) != 2:
+            return None
+        return int(parts[0]), parts[1].strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _is_claude_cmd(cmd):
+    return os.path.basename((cmd or "").strip()) == "claude"
+
+
+def claude_pid(start=None, parent_of=None):
+    """Nearest process, from `start` (default: this one) up through its
+    parents, whose command basename is `claude`; None if there is none.
+    MAESTRO_CLAUDE_PID, when an integer, is returned instead."""
+    override = os.environ.get("MAESTRO_CLAUDE_PID")
+    if override:
+        try:
+            return int(override)
+        except ValueError:
+            pass
+    parent_of = parent_of or _ps_parent_of
+    pid = os.getpid() if start is None else start
+    for _ in range(MAX_LEVELS):
+        info = parent_of(pid)
+        if not info:
+            return None
+        ppid, cmd = info
+        if _is_claude_cmd(cmd):
+            return pid
+        if not ppid or ppid == pid:
+            return None
+        pid = ppid
+    return None
+
+
+def is_claude(pid):
+    """True when `pid` exists and its command basename is `claude`."""
+    info = _ps_parent_of(pid)
+    return bool(info) and _is_claude_cmd(info[1])

@@ -828,6 +828,36 @@ def late_report_case():
           c8.state()["nodes"][aid8].get("report_status"))
 
 
+def stale_flag_case():
+    print("\n  finished and dead sessions do not ask for you")
+    sys.path.insert(0, str(PLUGIN))
+    import board, proc
+    chain = {10: (9, "/bin/zsh"), 9: (8, "/Users/x/.local/bin/claude"), 8: (1, "-zsh")}
+    check("nearest claude ancestor is found", proc.claude_pid(10, parent_of=chain.get) == 9)
+    check("no claude ancestor gives None", proc.claude_pid(8, parent_of=chain.get) is None)
+
+    now = time.time()
+    live = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
+    check("a live claude pid is live", board.session_live(live, now, is_claude=lambda p: True))
+    check("a dead or reused pid is not", not board.session_live(live, now, is_claude=lambda p: False))
+    check("an ended session is not", not board.session_live(
+        {**live, "nodes": {"root": {"id": "root", "status": "done"}}}, now, is_claude=lambda p: True))
+    old = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now - 90000}
+    check("an old ledger with no pid is not", not board.session_live(old, now))
+    check("a recent ledger with no pid is", board.session_live({**old, "updated": now - 60}, now))
+
+    ws = workspace()
+    c = Conductor(PLUGIN, ws, "flag0000-0000-0000-0000-000000000000")
+    c.fire(hook_event_name="SessionStart", source="startup")
+    c.fire(hook_event_name="Notification", notification_type="permission_prompt", message="x")
+    (c.dir / "question.json").write_text('{"question": "?"}')
+    c.fire(hook_event_name="SessionEnd")
+    check("ending a session clears needs_input", c.state().get("needs_input") is False)
+    check("and removes its open question", not (c.dir / "question.json").exists())
+    row = board.summarise(ws, c.dir)
+    check("the rail row does not ask for you", row["needsInput"] is False and row["liveSession"] is False, row)
+
+
 def main():
     tokens_case()
     digest_case()
@@ -854,6 +884,7 @@ def main():
     scripts_dir_case()
     description_case()
     late_report_case()
+    stale_flag_case()
     print("\n  " + ("PASS" if not FAILURES else f"FAIL ({len(FAILURES)})"))
     return 1 if FAILURES else 0
 
