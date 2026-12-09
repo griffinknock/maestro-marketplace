@@ -331,7 +331,16 @@ def claude_bin():
     return "claude"
 
 
-def spawn_warp(repo, prompt, title=None, color="blue", new_window=False):
+def claude_command(prompt, env=None, binary="claude"):
+    """One shell line: `K=V` pairs (sorted, quoted), the binary, the quoted prompt."""
+    parts = [f"{k}={shlex.quote(str(v))}" for k, v in sorted((env or {}).items())]
+    parts.append(binary)
+    if prompt:
+        parts.append(shlex.quote(" ".join(str(prompt).split())))
+    return " ".join(parts)
+
+
+def spawn_warp(repo, prompt, title=None, color="blue", new_window=False, env=None):
     """Open a Warp tab via a Tab Config + the warp:// URI scheme.
 
     More robust than driving a terminal with AppleScript: Warp reads a TOML file
@@ -342,10 +351,7 @@ def spawn_warp(repo, prompt, title=None, color="blue", new_window=False):
         return {"ok": False, "error": "Warp spawning is macOS only"}
     slug = slugify(title or Path(repo).name)
     d = Path.home() / ".warp" / "tab_configs"
-    cmd = "claude"
-    if prompt:
-        one = " ".join(str(prompt).split())
-        cmd = "claude " + shlex.quote(one)
+    cmd = claude_command(prompt, env)
     toml = [
         f'name = {json.dumps(str(title or Path(repo).name))}',
         f'color = {json.dumps(WARP_COLOR.get(color, "blue"))}',
@@ -385,21 +391,21 @@ def pick_terminal():
     return "ghostty"
 
 
-def spawn(repo, prompt, title=None, color="blue", new_window=False):
+def spawn(repo, prompt, title=None, color="blue", new_window=False, env=None):
     which = pick_terminal()
     if which == "warp":
-        res = spawn_warp(repo, prompt, title, color, new_window)
+        res = spawn_warp(repo, prompt, title, color, new_window, env)
         if res.get("ok"):
             return {**res, "terminal": "warp"}
         # Warp is the default but should never be a dead end.
-        alt = spawn_ghostty(repo, prompt, title, new_window)
+        alt = spawn_ghostty(repo, prompt, title, new_window, env)
         return {**alt, "terminal": "ghostty",
                 "note": "Warp spawn failed, fell back to Ghostty: " + str(res.get("error"))}
-    res = spawn_ghostty(repo, prompt, title, new_window)
+    res = spawn_ghostty(repo, prompt, title, new_window, env)
     return {**res, "terminal": "ghostty"}
 
 
-def spawn_ghostty(repo, prompt, title=None, new_window=False):
+def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None):
     """Open a Ghostty tab in `repo` running `claude`, with `prompt` pre-typed.
 
     Ghostty 1.3+ AppleScript. `initial input` types the prompt but does NOT send
@@ -408,12 +414,16 @@ def spawn_ghostty(repo, prompt, title=None, new_window=False):
     """
     if sys.platform != "darwin":
         return {"ok": False, "error": "AppleScript spawning is macOS only"}
+    # The command stays the bare binary; with env it runs under /usr/bin/env.
+    command = claude_bin()
+    if env:
+        command = "/usr/bin/env " + claude_command(None, env, command)
     body = [
         'tell application "Ghostty"',
         "  activate",
         "  set cfg to new surface configuration",
         f"  set initial working directory of cfg to {osa_str(repo)}",
-        f"  set command of cfg to {osa_str(claude_bin())}",
+        f"  set command of cfg to {osa_str(command)}",
     ]
     if prompt:
         # One line, deliberately. `initial input` types into the prompt without

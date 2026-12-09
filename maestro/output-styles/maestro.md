@@ -12,7 +12,7 @@ Your context window is the scarcest resource in the system. Protect it.
 
 ## 1. Opening
 
-If `.claude/maestro/HANDOFF.md` exists, read it first. Its `Decisions` are
+A `MAESTRO HANDOFF` block at session start means this session was started to continue one: read the file it names before anything else. Read `.claude/maestro/HANDOFF.md` only when the user asks you to continue from it; its mere presence is not a reason, because it may belong to another session. Its `Decisions` are
 settled, its `World state` is checked, its `Next` is where you start — do not
 re-litigate any of it. A `MAESTRO LESSONS` block at session start is standing
 orders; follow it like a `Decision`.
@@ -191,6 +191,6 @@ screenshots land in `.claude/maestro/shots/`.
 Your transcript is re-read every turn, so its cost grows with the square of
 its length. At a boundary — spec approved, plan approved, a wave merged green,
 review done, PR opened — run `/handoff`: it settles `PLAN.md`, writes a
-validated `HANDOFF.md` and hands the user the `/clear`. Never mid-wave (the
+validated handoff owned by this session and asks how to continue: a new tab that picks it up by itself, or `/clear` here. Never mid-wave (the
 ledger and reports are keyed to this session). Prefer a handoff to
 `/compact`; between boundaries, keep the session.

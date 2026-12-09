@@ -10,6 +10,7 @@ a session launched with MAESTRO_HANDOFF=<id>, or the same terminal's
     handoff.py path       --session <sid>   print the handoff file path
     handoff.py ready      --session <sid>   validate: record + by-hand copy
     handoff.py claim-here --session <sid>   let this terminal's /clear continue it
+    handoff.py launch     --session <sid>   open a new tab that continues it
     handoff.py pickup                       SessionStart hook (stdin payload)
 
 Standard library only. `pickup` fails open: any error is exit 0, no output.
@@ -33,6 +34,13 @@ try:
 except Exception as _e:       # pickup is a hook and must fail open; see main()
     ledger = proc = None
     IMPORT_ERROR = _e
+
+try:
+    import board        # only `launch` needs it; pickup must not depend on it
+    BOARD_ERROR = None
+except Exception as _e:
+    board = None
+    BOARD_ERROR = _e
 
 CLAIM_TTL = 900
 
@@ -130,6 +138,23 @@ def cmd_claim_here(sid):
     print(sid8)
 
 
+def cmd_launch(sid, title=None):
+    d = _need_dir(sid)
+    sid8 = _sid8(sid)
+    rec = _read(d / f"{sid8}.json")
+    if not rec:
+        raise Refused(f"no ready handoff for {sid8}; run `ready` first")
+    if rec.get("claimed_by"):
+        raise Refused(f"handoff {sid8} was already claimed")
+    if board is None:
+        raise Refused(f"cannot open a tab: {BOARD_ERROR}")
+    repo = d.parent.parent.parent
+    res = board.spawn(repo, "Continue the handoff.", title=title or repo.name,
+                      env={"MAESTRO_HANDOFF": sid8})
+    print(json.dumps(res))
+    return 0 if res.get("ok") else 2
+
+
 def _entitled_id(payload):
     source = payload.get("source")
     if source == "startup":
@@ -186,6 +211,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("path", "ready", "claim-here"):
         sub.add_parser(name).add_argument("--session", required=True)
+    sub.add_parser("launch").add_argument("--title")
+    sub.choices["launch"].add_argument("--session", required=True)
     sub.add_parser("pickup")
     args = ap.parse_args(argv)
 
@@ -208,6 +235,8 @@ def main(argv=None):
         return 0
 
     try:
+        if args.cmd == "launch":
+            return cmd_launch(args.session, args.title)
         {"path": cmd_path, "ready": cmd_ready,
          "claim-here": cmd_claim_here}[args.cmd](args.session)
     except Refused as e:

@@ -147,6 +147,20 @@ r = subprocess.run([sys.executable, str(lone / "handoff.py"), "pickup"],
 check("pickup fails open when ledger cannot be imported",
       r.returncode == 0 and r.stdout == "", f"rc={r.returncode} err={r.stderr[-200:]}")
 
+print("\n=== launch ===")
+sys.path.insert(0, str(Path(PLUGIN)))
+import board
+check("env comes first, sorted, quoted", board.claude_command("go on", {"MAESTRO_HANDOFF": "aaaa0000"}) == "MAESTRO_HANDOFF=aaaa0000 claude 'go on'")
+check("no env, no prompt", board.claude_command(None) == "claude")
+check("a multi-line prompt becomes one line", board.claude_command("a\n  b") == "claude 'a b'")
+check("values are quoted", board.claude_command(None, {"X": "a b"}) == "X='a b' claude")
+check("keys are sorted", board.claude_command(None, {"B": "1", "A": "2"}) == "A=2 B=1 claude")
+check("launch without a ready record refuses", run("launch", "--session", "zzzz0000-…").returncode == 2)
+r = run("launch", "--session", F)
+check("launch with a ledger but no ready record refuses", r.returncode == 2 and "no ready handoff" in r.stderr, r.stderr)
+r = run("launch", "--session", B)
+check("launch of an already claimed handoff refuses", r.returncode == 2 and "already claimed" in r.stderr, r.stderr)
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} failed: {FAILURES}")
