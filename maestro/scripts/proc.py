@@ -1,12 +1,23 @@
 """Process helpers: find the Claude Code process a hook runs under, and check
 that a recorded pid is still one. Used to tell live sessions from dead ones.
+Also where Warp reads the tab configs a session is launched from, so the board
+(which writes them) and the handoff hook (which removes one) share one answer
+without the hook loading the board's web server.
 
 Standard library only. No output and no side effects on import.
 """
 import os
 import subprocess
+from pathlib import Path
 
 MAX_LEVELS = 12
+
+
+def warp_tab_configs():
+    """Warp's tab-config directory: $MAESTRO_WARP_TAB_CONFIGS, else
+    ~/.warp/tab_configs."""
+    o = os.environ.get("MAESTRO_WARP_TAB_CONFIGS")
+    return Path(o).expanduser() if o else Path.home() / ".warp" / "tab_configs"
 
 
 def _ps_parent_of(pid):

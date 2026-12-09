@@ -5,7 +5,8 @@ Each conductor session writes its own handoff file and record under
 `<ledger parent>/handoffs/`. The `SessionStart` hook (`handoff.py pickup`)
 injects "continue from this handoff" into the one session entitled to it:
 a session launched with MAESTRO_HANDOFF=<id>, or the same terminal's
-/clear after `claim-here`. Anything else gets nothing.
+/clear after `claim-here`. Anything else gets nothing — except a reopened
+launch tab whose handoff another session already continued, which is told so.
 
     handoff.py path       --session <sid>   print the handoff file path
     handoff.py ready      --session <sid>   validate: record + by-hand copy
@@ -14,6 +15,7 @@ a session launched with MAESTRO_HANDOFF=<id>, or the same terminal's
     handoff.py pickup                       SessionStart hook (stdin payload)
 
 Standard library only. `pickup` fails open: any error is exit 0, no output.
+The other subcommands refuse with exit 2 and the reason on stderr.
 """
 import argparse
 import fcntl
@@ -35,18 +37,26 @@ except Exception as _e:       # pickup is a hook and must fail open; see main()
     ledger = proc = None
     IMPORT_ERROR = _e
 
-try:
-    import board        # only `launch` needs it; pickup must not depend on it
-    BOARD_ERROR = None
-except Exception as _e:
-    board = None
-    BOARD_ERROR = _e
+# Loaded by `launch` only (see _board). `pickup` runs on every session start
+# and must not pay for the board's web-server imports.
+board = None
 
 CLAIM_TTL = 900
 
 
 class Refused(Exception):
     pass
+
+
+def _board():
+    global board
+    if board is None:
+        try:
+            import board as loaded
+        except Exception as e:
+            raise Refused(f"cannot open a tab: {e}")
+        board = loaded
+    return board
 
 
 def _sid8(sid):
@@ -70,6 +80,12 @@ def _need_dir(sid):
 
 def _claims_dir():
     return ledger.sessions_dir().parent / "handoff-claims"
+
+
+def _launch_slug(sid8):
+    """The Warp tab-config slug `launch` uses: its own file, never the board's
+    `maestro-<repo>.toml`."""
+    return f"handoff-{sid8}"
 
 
 def _sha(path):
@@ -98,6 +114,12 @@ def _write(path, rec):
     tmp = Path(path).with_name(f".{Path(path).name}.tmp")
     tmp.write_text(json.dumps(rec))
     tmp.replace(path)
+
+
+def _context(text):
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                   "additionalContext": text},
+            "suppressOutput": True}
 
 
 def cmd_path(sid):
@@ -146,11 +168,14 @@ def cmd_launch(sid, title=None):
         raise Refused(f"no ready handoff for {sid8}; run `ready` first")
     if rec.get("claimed_by"):
         raise Refused(f"handoff {sid8} was already claimed")
-    if board is None:
-        raise Refused(f"cannot open a tab: {BOARD_ERROR}")
+    spawner = _board()
     repo = d.parent.parent.parent
-    res = board.spawn(repo, "Continue the handoff.", title=title or repo.name,
-                      env={"MAESTRO_HANDOFF": sid8})
+    path = rec.get("path") or str(d / f"{sid8}.md")
+    # The prompt names this handoff, so a missed injection never falls back
+    # to the latest by-hand copy, which may be another session's.
+    prompt = f"Continue handoff {sid8}: read {path} and continue from its Next section."
+    res = spawner.spawn(repo, prompt, title=title or repo.name,
+                        env={"MAESTRO_HANDOFF": sid8}, slug=_launch_slug(sid8))
     print(json.dumps(res))
     return 0 if res.get("ok") else 2
 
@@ -174,6 +199,16 @@ def _entitled_id(payload):
     return None
 
 
+def _drop_launch_config(hid):
+    """Warp has read the launch's tab config by the time its session starts;
+    removing it takes the launch out of Warp's tab menu, so it cannot be
+    reopened to send its prompt again."""
+    try:
+        (proc.warp_tab_configs() / f"maestro-{_launch_slug(hid)}.toml").unlink()
+    except OSError:
+        pass
+
+
 def pickup(payload):
     """The hook JSON dict to print, or None to stay silent."""
     if not isinstance(payload, dict) or payload.get("agent_id"):
@@ -182,13 +217,23 @@ def pickup(payload):
     d = _handoffs_dir(hid)
     if d is None:
         return None
+    sid = payload.get("session_id") or "unknown"
     with _locked(d):
         rec = _read(d / f"{hid}.json")
-        if not rec or rec.get("claimed_by"):
+        if not rec:
             return None
-        rec["claimed_by"] = payload.get("session_id") or "unknown"
+        if rec.get("claimed_by"):
+            # A launch tab reopened later still carries MAESTRO_HANDOFF.
+            if payload.get("source") == "startup" and rec["claimed_by"] != sid:
+                return _context(
+                    f"MAESTRO HANDOFF — handoff {hid} was already continued by session "
+                    f"{str(rec['claimed_by'])[:8]}. Do not continue it. Tell the user this "
+                    "tab was reopened from an old launch, and ask what they want to do.")
+            return None
+        rec["claimed_by"] = sid
         rec["claimed_at"] = time.time()
         _write(d / f"{hid}.json", rec)
+    _drop_launch_config(hid)
     path = rec.get("path", "")
     try:
         intact = _sha(path) == rec.get("sha256")
@@ -201,9 +246,7 @@ def pickup(payload):
         text = (f"MAESTRO HANDOFF — a handoff from {hid} was waiting, but {path} changed after it "
                 "was validated. Tell the user, and ask whether to continue from it or run "
                 "/handoff again in the old session.")
-    return {"hookSpecificOutput": {"hookEventName": "SessionStart",
-                                   "additionalContext": text},
-            "suppressOutput": True}
+    return _context(text)
 
 
 def main(argv=None):
@@ -239,8 +282,8 @@ def main(argv=None):
             return cmd_launch(args.session, args.title)
         {"path": cmd_path, "ready": cmd_ready,
          "claim-here": cmd_claim_here}[args.cmd](args.session)
-    except Refused as e:
-        print(str(e), file=sys.stderr)
+    except (Refused, OSError) as e:
+        print(f"handoff.py {args.cmd}: {e}", file=sys.stderr)
         return 2
     return 0
 

@@ -340,17 +340,20 @@ def claude_command(prompt, env=None, binary="claude"):
     return " ".join(parts)
 
 
-def spawn_warp(repo, prompt, title=None, color="blue", new_window=False, env=None):
+def spawn_warp(repo, prompt, title=None, color="blue", new_window=False, env=None,
+               slug=None):
     """Open a Warp tab via a Tab Config + the warp:// URI scheme.
 
     More robust than driving a terminal with AppleScript: Warp reads a TOML file
     we own, so there is no scripting dictionary to guess at. Parameters cannot
-    be passed through the URI, so the prompt is baked into the command.
+    be passed through the URI, so the prompt is baked into the command. The
+    config is named from `slug` when given, else from the title, so a caller
+    can own its file without changing the tab's visible title.
     """
     if sys.platform != "darwin":
         return {"ok": False, "error": "Warp spawning is macOS only"}
-    slug = slugify(title or Path(repo).name)
-    d = Path.home() / ".warp" / "tab_configs"
+    slug = slugify(slug or title or Path(repo).name)
+    d = proc.warp_tab_configs()
     cmd = claude_command(prompt, env)
     toml = [
         f'name = {json.dumps(str(title or Path(repo).name))}',
@@ -391,10 +394,10 @@ def pick_terminal():
     return "ghostty"
 
 
-def spawn(repo, prompt, title=None, color="blue", new_window=False, env=None):
+def spawn(repo, prompt, title=None, color="blue", new_window=False, env=None, slug=None):
     which = pick_terminal()
     if which == "warp":
-        res = spawn_warp(repo, prompt, title, color, new_window, env)
+        res = spawn_warp(repo, prompt, title, color, new_window, env, slug)
         if res.get("ok"):
             return {**res, "terminal": "warp"}
         # Warp is the default but should never be a dead end.
