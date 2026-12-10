@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -12,6 +12,26 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafafa">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0c0e12">
+<script>
+/* Resolve the theme before first paint: the board's one theme authority. */
+(function(){
+  var COLORS={light:'#fafafa',dark:'#0c0e12'};
+  window.maestroTheme={
+    saved:function(){
+      try{var v=JSON.parse(localStorage.getItem('maestro.theme'));
+          return v==='light'||v==='dark'?v:'auto';}catch(e){return 'auto';}
+    },
+    apply:function(pref){
+      var dark=pref==='dark'||(pref!=='light'&&window.matchMedia('(prefers-color-scheme: dark)').matches);
+      var t=dark?'dark':'light', ms=document.querySelectorAll('meta[name="theme-color"]');
+      document.documentElement.dataset.theme=t;
+      for(var i=0;i<ms.length;i++) ms[i].setAttribute('content',COLORS[t]);
+      return t;
+    }
+  };
+  maestroTheme.apply(maestroTheme.saved());
+})();
+</script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/mermaid/10.9.1/mermaid.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <style>
@@ -24,11 +44,13 @@
     --dots:#d4d4d8;
     --radius:10px; --mono:ui-monospace,Menlo,Monaco,Consolas,"Liberation Mono",monospace;
     --tempo:2.4s;
+    color-scheme: light;
   }
   html[data-theme="dark"]{
     --bg:#0c0e12; --panel:#14171d; --panel2:#191d25; --line:#262b35; --line2:#1e232b;
     --ink:#e9ecf1; --ink2:#a2abbd; --ink3:#6c7689; --dots:#2a303b;
     --emerald:#34d399; --amber:#fbbf24; --red:#fb7185; --blue:#60a5fa; --violet:#c084fc;
+    color-scheme: dark;
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--ink);
@@ -460,10 +482,9 @@ const prefs={ get(k,d){try{const v=localStorage.getItem('maestro.'+k);return v==
 /* Theme cycles auto → light → dark. `auto` follows the OS, so the board
    matches your terminal and your editor without you touching anything. */
 const sysDark = window.matchMedia('(prefers-color-scheme: dark)');
-let THEME = prefs.get('theme','auto');
+let THEME = maestroTheme.saved();
 function paintTheme(){
-  const t = THEME==='auto' ? (sysDark.matches?'dark':'light') : THEME;
-  document.documentElement.dataset.theme = t;
+  maestroTheme.apply(THEME);
   const btn=document.getElementById('theme');
   if(btn) btn.textContent = THEME==='auto'?'auto':THEME;
 }
@@ -493,7 +514,6 @@ $('#theme').onclick=()=>{
   prefs.set('theme',THEME); paintTheme();
   if(HAS_MERMAID) applyMermaidTheme(); drawGraph(true);
 };
-paintTheme();
 $('#collapseSeg').onclick=e=>{
   const b=e.target.closest('button'); if(!b) return;
   AUTO = b.dataset.c==='auto'; prefs.set('autoCollapse',AUTO);

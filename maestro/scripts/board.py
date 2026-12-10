@@ -623,7 +623,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({
                 "name": "Maestro", "short_name": "Maestro",
                 "start_url": "/", "display": "standalone",
-                "background_color": "#12151b", "theme_color": "#12151b",
+                "background_color": "#0c0e12", "theme_color": "#0c0e12",
                 "icons": [{"src": "/icon.png", "sizes": "180x180", "type": "image/png"},
                           {"src": "/icon.png?size=512", "sizes": "512x512",
                            "type": "image/png", "purpose": "any maskable"}],
