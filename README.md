@@ -369,7 +369,7 @@ context, so the budget is **silence, unless there is a finding**.
   digest so you can use it now. The ledger also hooks `UserPromptSubmit`:
   your next message hands queued reports over, so one queued behind a turn
   you interrupted with Esc is not announced again. It prints nothing on that
-  event and logs only the first 200 characters of the prompt. A report still
+  event and logs only the prompt's length, never its text. A report still
   queued when the session ends comes back as `REPORT RECOVERED` on resume.
 - **A stalled agent.** An agent with no sign of life for `MAESTRO_STALL_SECONDS`
   (default `600`, ten minutes): no tool call and no write to its own
@@ -823,7 +823,7 @@ so one orphaned by a deleted session dir dies on its own.
   current                  pointer to the newest session dir
   <session-id>/
     events.jsonl           every hook payload, appended (of a prompt you
-                           send, only its first 200 characters)
+                           send, only its length, never its text)
     state.json             the reconstructed agent tree; each finished node
                            keeps the tail of the agent's best report (`result`),
                            its `report_status` (`delivered`,
