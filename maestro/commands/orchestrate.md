@@ -35,4 +35,9 @@ Do **not** start any work yet. Produce the score first.
    you plan to run, and where the phase boundaries fall — the points where you
    will `/handoff` and the user clears the session.
 
-Then stop and wait for me. Say exactly: `Approve, or tell me what to change.`
+Once the whole score is printed, ask the decisions from step 5 through
+`AskUserQuestion` (up to four questions in one call, your pick first), revise
+the plan for any answer that differs from your pick, then ask with
+`AskUserQuestion`: **Approve** (first, recommended), **Change something**. If
+agents are in flight, use the printed form from the output style instead. Do
+not start work before the answer.

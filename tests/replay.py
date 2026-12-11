@@ -35,7 +35,10 @@ ENV = {**os.environ, "MAESTRO_CAFFEINATE": "0", "MAESTRO_QUIET": "1",
        # back on explicitly, scoped to its own temp store dir.
        "MAESTRO_LESSONS": "0",
        # The session registry (ledger.py) stays out of ~/.claude too.
-       "MAESTRO_SESSIONS_DIR": tempfile.mkdtemp(prefix="maestro-sessions-")}
+       "MAESTRO_SESSIONS_DIR": tempfile.mkdtemp(prefix="maestro-sessions-"),
+       # A replayed SessionStart records this pid instead of walking the real
+       # process tree. Above macOS's pid ceiling, so it is never a live process.
+       "MAESTRO_CLAUDE_PID": "4242424"}
 
 # Which events each script is actually wired to in maestro/hooks/hooks.json.
 # Replaying a wiring that does not ship would prove nothing.

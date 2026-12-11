@@ -38,8 +38,12 @@ PATHISH = re.compile(r"^[A-Za-z0-9_.@/~+-]+$")
 
 
 def base_of(handoff):
-    """Paths in the handoff resolve against the workspace, not this script."""
+    """Paths in the handoff resolve against the workspace, not this script or
+    the shell's cwd: `<ws>/.claude/maestro/HANDOFF.md` and a session's own
+    `<ws>/.claude/maestro/handoffs/<sid8>.md` both resolve against `<ws>`."""
     parts = handoff.resolve().parts
+    if len(parts) >= 5 and parts[-4:-1] == (".claude", "maestro", "handoffs"):
+        return Path(*parts[:-4])
     if len(parts) >= 4 and parts[-3:-1] == (".claude", "maestro"):
         return Path(*parts[:-3])
     return Path.cwd()

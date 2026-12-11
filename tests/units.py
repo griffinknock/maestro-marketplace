@@ -190,6 +190,37 @@ def handoff_case():
     shutil.rmtree(root, ignore_errors=True)
 
 
+def handoff_dir_case():
+    """A per-session handoff resolves its paths against the workspace, not the
+    shell's cwd: a conductor that has cd'd into src/ gets no false failures."""
+    print("\n=== handoff gate — per-session file, run from a subdirectory ===")
+    script = PLUGIN / "handoff_check.py"
+    ws = Path(tempfile.mkdtemp(prefix="maestro-handoff-dir-"))
+    subprocess.run(["git", "-C", str(ws), "init", "-q", "-b", "main"], check=True)
+    (ws / "src").mkdir()
+    (ws / "src" / "app.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", str(ws), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(ws), "-c", "user.email=t@example.com",
+                    "-c", "user.name=t", "commit", "-qm", "init"], check=True)
+
+    def handoff(key_file):
+        h = write_lines(ws / ".claude" / "maestro" / "handoffs" / "abcd1234.md", [
+            "# Handoff — per session", "## Goal", "x", "## Decisions", "- y",
+            "## World state", "- branch: main", f"- key files: `{key_file}` — entry",
+            "## Next", "1. go",
+        ])
+        return subprocess.run([sys.executable, str(script), str(h)],
+                              capture_output=True, text=True, cwd=ws / "src")
+
+    r = handoff("src/app.py:3")
+    check("handoffs/<sid8>.md passes when checked from a subdirectory",
+          r.returncode == 0 and "HANDOFF PASS" in r.stdout, r.stdout.strip())
+    r = handoff("src/missing.py:3")
+    check("and a missing path in it still fails",
+          r.returncode == 1 and "src/missing.py" in r.stdout, r.stdout.strip())
+    shutil.rmtree(ws, ignore_errors=True)
+
+
 def handback_rec(tid, message):
     return json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
         {"type": "tool_use", "id": tid, "name": "SubagentHandback",
@@ -693,10 +724,444 @@ def scripts_dir_case():
           ctx.startswith("Maestro scripts: ") and Path(ctx.split(": ", 1)[1], "lessons.py").is_file(), ctx)
 
 
+def description_case():
+    print("\n  a node keeps the description it was dispatched with")
+    ws = workspace()
+    c = Conductor(PLUGIN, ws, "desc0000-0000-0000-0000-000000000000")
+    ids = c.dispatch(1, names=["scout-lanes"])
+    aid = ids["scout-lanes"]
+    c.fire(hook_event_name="PreToolUse", tool_name="Bash", agent_id=aid,
+           agent_type="scout-lanes",
+           tool_input={"command": "cd /private/tmp && ls", "description": "cd /private/tmp && ls"})
+    n = c.state()["nodes"][aid]
+    check("description is still the dispatch label", n.get("description") == "scout-lanes", n.get("description"))
+    check("the Bash call is recorded as activity", n.get("activity") == "cd /private/tmp && ls", n.get("activity"))
+    c.tool_call()
+    root = c.state()["nodes"]["root"]
+    check("the conductor keeps 'conducting'", root.get("description") == "conducting", root.get("description"))
+    check("the conductor's Bash call is its activity", root.get("activity") == "git status", root.get("activity"))
+
+
+def late_report_case():
+    print("\n  a report queued behind the conductor's turn")
+    def teammate(c, name):
+        ids = c.dispatch(1, names=[name])
+        c.fire(hook_event_name="PostToolUse", tool_name="Agent", tool_input={},
+               tool_response={"status": "teammate_spawned", "agent_id": ids[name],
+                              "team_name": "session-late"})
+        return ids[name]
+    def age_queue(c, aid, seconds):
+        sf = c.dir / "state.json"
+        st = json.loads(sf.read_text())
+        st["nodes"][aid]["queued_at"] = time.time() - seconds
+        st["nodes"][aid]["last_stop_at"] = time.time() - seconds
+        sf.write_text(json.dumps(st))
+
+    ws = workspace()
+    c = Conductor(PLUGIN, ws, "late0000-0000-0000-0000-000000000000")
+    aid = teammate(c, "scout-late")
+    c.tool_call()                                   # the conductor is mid-turn
+    c.finish(aid, "scout-late")
+    n = c.state()["nodes"][aid]
+    check("mid-turn teammate report is queued, not delivered", n.get("report_status") == "queued", n.get("report_status"))
+    c.tool_call()
+    check("nothing said inside the grace period", not c.msgs, c.msgs)
+    age_queue(c, aid, 120)
+    c.tool_call()
+    waiting = [m for m in c.msgs if "REPORT WAITING" in m]
+    check("the digest is handed over mid-turn", len(waiting) == 1 and "scout-late" in waiting[0], c.msgs)
+    check("the digest carries the report", "traced the attribution rules" in (waiting[0] if waiting else ""))
+    c.tool_call()
+    check("said once", len([m for m in c.msgs if "REPORT WAITING" in m]) == 1, c.msgs)
+    c.fire(hook_event_name="Stop")
+    check("the turn ending marks it delivered", c.state()["nodes"][aid].get("report_status") == "delivered")
+
+    c2 = Conductor(PLUGIN, workspace(), "late1111-0000-0000-0000-000000000000")
+    aid2 = teammate(c2, "scout-idle")
+    c2.fire(hook_event_name="Stop")                 # the conductor is idle
+    c2.finish(aid2, "scout-idle")
+    check("a report landing while the conductor is idle is delivered", c2.state()["nodes"][aid2].get("report_status") == "delivered")
+    c2.tool_call(); age_queue(c2, aid2, 120); c2.tool_call()
+    check("and is never announced as waiting", not [m for m in c2.msgs if "REPORT WAITING" in m], c2.msgs)
+
+    c3 = Conductor(PLUGIN, workspace(), "late2222-0000-0000-0000-000000000000")
+    ids3 = c3.dispatch(1, names=["scout-fg"])
+    c3.tool_call(); c3.finish(ids3["scout-fg"], "scout-fg")
+    check("a foreground agent's report is still delivered", c3.state()["nodes"][ids3["scout-fg"]].get("report_status") == "delivered")
+
+    # The stop can precede the teammate mark: TeammateIdle flips it to queued.
+    c4 = Conductor(PLUGIN, workspace(), "late3333-0000-0000-0000-000000000000")
+    ids4 = c4.dispatch(1, names=["scout-flip"])
+    aid4 = ids4["scout-flip"]
+    c4.tool_call()
+    c4.finish(aid4, "scout-flip")
+    check("unmarked agent finishing mid-turn is first recorded delivered",
+          c4.state()["nodes"][aid4].get("report_status") == "delivered")
+    c4.fire(hook_event_name="TeammateIdle", teammate_name="scout-flip",
+            agent_id=aid4, team_name="session-late")
+    check("TeammateIdle flips it to queued", c4.state()["nodes"][aid4].get("report_status") == "queued",
+          c4.state()["nodes"][aid4].get("report_status"))
+
+    # Two queue periods for one long-lived teammate: the clock restarts.
+    c5 = Conductor(PLUGIN, workspace(), "late4444-0000-0000-0000-000000000000")
+    aid5 = teammate(c5, "scout-long")
+    c5.tool_call(); c5.finish(aid5, "scout-long")
+    age_queue(c5, aid5, 240); c5.tool_call()
+    check("cycle 1 announced once", len([m for m in c5.msgs if "REPORT WAITING" in m]) == 1, c5.msgs)
+    c5.fire(hook_event_name="Stop")
+    c5.tool_call()                                  # an ordinary tool call reopens the turn
+    c5.finish(aid5, "scout-long")
+    n5 = c5.state()["nodes"][aid5]
+    check("cycle 2 report is queued", n5.get("report_status") == "queued", n5.get("report_status"))
+    check("cycle 2 has a fresh queue clock", time.time() - float(n5.get("queued_at") or 0) < 10, n5.get("queued_at"))
+    c5.tool_call()
+    check("cycle 2 is quiet inside the grace period", len([m for m in c5.msgs if "REPORT WAITING" in m]) == 1, c5.msgs)
+    age_queue(c5, aid5, 120); c5.tool_call()
+    check("cycle 2 is announced too", len([m for m in c5.msgs if "REPORT WAITING" in m]) == 2, c5.msgs)
+
+    # An already-marked teammate's status is right as recorded: no flip.
+    c6 = Conductor(PLUGIN, workspace(), "late5555-0000-0000-0000-000000000000")
+    aid6 = teammate(c6, "scout-marked")
+    c6.fire(hook_event_name="Stop")
+    c6.finish(aid6, "scout-marked")
+    c6.tool_call()
+    c6.fire(hook_event_name="TeammateIdle", teammate_name="scout-marked",
+            agent_id=aid6, team_name="session-late")
+    check("an already-marked teammate does not flip to queued",
+          c6.state()["nodes"][aid6].get("report_status") == "delivered",
+          c6.state()["nodes"][aid6].get("report_status"))
+
+    # A repeat stop during the queue period must not leak the old clock.
+    c7 = Conductor(PLUGIN, workspace(), "late6666-0000-0000-0000-000000000000")
+    aid7 = teammate(c7, "scout-repeat")
+    c7.tool_call(); c7.finish(aid7, "scout-repeat")
+    age_queue(c7, aid7, 240); c7.tool_call()
+    check("repeat: cycle 1 announced once", len([m for m in c7.msgs if "REPORT WAITING" in m]) == 1, c7.msgs)
+    c7.finish(aid7, "scout-repeat", last="Report stands as sent.")
+    c7.fire(hook_event_name="Stop")
+    c7.tool_call()
+    c7.finish(aid7, "scout-repeat")
+    n7 = c7.state()["nodes"][aid7]
+    check("repeat: cycle 2 is queued", n7.get("report_status") == "queued", n7.get("report_status"))
+    check("repeat: cycle 2 has a fresh queue clock", time.time() - float(n7.get("queued_at") or 0) < 10, n7.get("queued_at"))
+    age_queue(c7, aid7, 120); c7.tool_call()
+    check("repeat: cycle 2 is announced", len([m for m in c7.msgs if "REPORT WAITING" in m]) == 2, c7.msgs)
+
+    # The flip guard also holds for a TeammateIdle without agent_id.
+    c8 = Conductor(PLUGIN, workspace(), "late7777-0000-0000-0000-000000000000")
+    aid8 = teammate(c8, "scout-noid")
+    c8.fire(hook_event_name="Stop")
+    c8.finish(aid8, "scout-noid")
+    c8.tool_call()
+    c8.fire(hook_event_name="TeammateIdle", teammate_name="scout-noid", team_name="session-late")
+    check("an agent_id-less TeammateIdle does not flip a marked teammate",
+          c8.state()["nodes"][aid8].get("report_status") == "delivered",
+          c8.state()["nodes"][aid8].get("report_status"))
+
+    # The user pressed Esc mid-turn: no Stop fires, so the turn still looks open.
+    c9 = Conductor(PLUGIN, workspace(), "late8888-0000-0000-0000-000000000000")
+    aid9 = teammate(c9, "scout-esc")
+    c9.tool_call()                                  # mid-turn, then Esc: no Stop
+    c9.finish(aid9, "scout-esc")
+    check("interrupt: a report landing after Esc is first recorded queued",
+          c9.state()["nodes"][aid9].get("report_status") == "queued",
+          c9.state()["nodes"][aid9].get("report_status"))
+    c9.fire(hook_event_name="UserPromptSubmit", prompt="carry on")
+    n9 = c9.state()["nodes"][aid9]
+    check("interrupt: the user's next prompt hands it over (delivered)",
+          n9.get("report_status") == "delivered" and "queued_at" not in n9, n9.get("report_status"))
+    check("interrupt: and opens the new turn", c9.state().get("turn_open") is True)
+    c9.tool_call(); age_queue(c9, aid9, 120); c9.tool_call()
+    check("interrupt: no redundant REPORT WAITING",
+          not [m for m in c9.msgs if "REPORT WAITING" in m], c9.msgs)
+
+    # A prompt that handed a report over also closes the flip window.
+    c11 = Conductor(PLUGIN, workspace(), "lateaaaa-0000-0000-0000-000000000000")
+    ids11 = c11.dispatch(1, names=["scout-preflip"])
+    aid11 = ids11["scout-preflip"]
+    c11.tool_call(); c11.finish(aid11, "scout-preflip")
+    time.sleep(0.05)
+    c11.fire(hook_event_name="UserPromptSubmit", prompt="next")
+    c11.fire(hook_event_name="TeammateIdle", teammate_name="scout-preflip",
+             agent_id=aid11, team_name="session-late")
+    check("a report handed over by a prompt is not flipped back to queued",
+          c11.state()["nodes"][aid11].get("report_status") == "delivered",
+          c11.state()["nodes"][aid11].get("report_status"))
+
+    # Quit with a report still queued, then resume.
+    c10 = Conductor(PLUGIN, workspace(), "late9999-0000-0000-0000-000000000000")
+    c10.fire(hook_event_name="SessionStart", source="startup")
+    aid10 = teammate(c10, "scout-quit")
+    c10.tool_call(); c10.finish(aid10, "scout-quit")
+    check("resume: queued before the session ends",
+          c10.state()["nodes"][aid10].get("report_status") == "queued")
+    c10.fire(hook_event_name="SessionEnd")
+    n10 = c10.state()["nodes"][aid10]
+    check("resume: SessionEnd turns a queued report into recovered",
+          n10.get("report_status") == "recovered" and "queued_at" not in n10,
+          (n10.get("report_status"), n10.get("queued_at")))
+    c10.fire(hook_event_name="SessionStart", source="resume")
+    check("resume: the resumed session starts with no open turn",
+          c10.state().get("turn_open") is False, c10.state().get("turn_open"))
+    age_queue(c10, aid10, 120)                      # past the grace and the late-report wait
+    c10.tool_call()
+    recovered = [m for m in c10.msgs if "REPORT RECOVERED" in m and "scout-quit" in m]
+    check("resume: exactly one REPORT RECOVERED", len(recovered) == 1, c10.msgs)
+    check("resume: no REPORT WAITING", not [m for m in c10.msgs if "REPORT WAITING" in m], c10.msgs)
+
+
+def prompt_hook_case():
+    """ledger.py on UserPromptSubmit: silent on stdout (a prompt hook's stdout
+    joins the user's prompt), exit 0, and only the prompt's length is stored."""
+    print("\n  UserPromptSubmit is recorded silently")
+    ws = workspace()
+    c = Conductor(PLUGIN, ws, "prmt0000-0000-0000-0000-000000000000")
+    c.fire(hook_event_name="SessionStart", source="startup")
+    long_prompt = "please keep this private " * 400
+    for extra in ({}, {"agent_id": "a-teammate-1"}):
+        p = {"session_id": c.sid, "cwd": str(ws), "hook_event_name": "UserPromptSubmit",
+             "prompt": long_prompt, **extra}
+        r = subprocess.run([sys.executable, str(PLUGIN / "ledger.py")], input=json.dumps(p),
+                           capture_output=True, text=True, env=ENV)
+        who = "a subagent's" if extra else "the conductor's"
+        check(f"{who} prompt: nothing on stdout, exit 0",
+              r.stdout == "" and r.returncode == 0, (r.returncode, r.stdout[:200]))
+    lines = [json.loads(x) for x in (c.dir / "events.jsonl").read_text().splitlines()]
+    prompts = [x for x in lines if x.get("hook_event_name") == "UserPromptSubmit"]
+    check("both prompts were logged", len(prompts) == 2, len(prompts))
+    check("the events log keeps no prompt text",
+          prompts and all("prompt" not in x for x in prompts),
+          [sorted(x) for x in prompts])
+    check("only the prompt's length",
+          prompts and all(x.get("prompt_len") == len(long_prompt) for x in prompts),
+          [x.get("prompt_len") for x in prompts])
+    check("and not even a head of it",
+          "please keep this private" not in (c.dir / "events.jsonl").read_text())
+    hooks = json.loads((PLUGIN.parent / "hooks" / "hooks.json").read_text())["hooks"]
+    cmds = [h["command"] for e in hooks.get("UserPromptSubmit", []) for h in e["hooks"]]
+    check("hooks.json wires ledger.py to UserPromptSubmit",
+          any("ledger.py" in x for x in cmds), cmds)
+    check("and only ledger.py (the re-check stays unwired)",
+          all("ledger.py" in x for x in cmds) and not any("reorchestrate" in x for x in cmds), cmds)
+
+
+def stale_flag_case():
+    print("\n  finished and dead sessions do not ask for you")
+    sys.path.insert(0, str(PLUGIN))
+    import board, proc
+    chain = {10: (9, "/bin/zsh"), 9: (8, "/Users/x/.local/bin/claude"), 8: (1, "-zsh")}
+    check("nearest claude ancestor is found", proc.claude_pid(10, parent_of=chain.get) == 9)
+    check("no claude ancestor gives None", proc.claude_pid(8, parent_of=chain.get) is None)
+
+    now = time.time()
+    live = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
+    check("a live claude pid is live", board.session_live(live, now, is_claude=lambda p: True))
+    check("a dead or reused pid is not", not board.session_live(live, now, is_claude=lambda p: False))
+    check("an ended session is not", not board.session_live(
+        {**live, "nodes": {"root": {"id": "root", "status": "done"}}}, now, is_claude=lambda p: True))
+    old = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now - 90000}
+    check("an old ledger with no pid is not", not board.session_live(old, now))
+    check("a recent ledger with no pid is", board.session_live({**old, "updated": now - 60}, now))
+
+    ws = workspace()
+    c = Conductor(PLUGIN, ws, "flag0000-0000-0000-0000-000000000000")
+    c.fire(hook_event_name="SessionStart", source="startup")
+    c.fire(hook_event_name="Notification", notification_type="permission_prompt", message="x")
+    (c.dir / "question.json").write_text('{"question": "?"}')
+    c.fire(hook_event_name="SessionEnd")
+    check("ending a session clears needs_input", c.state().get("needs_input") is False)
+    check("and removes its open question", not (c.dir / "question.json").exists())
+    row = board.summarise(ws, c.dir)
+    check("the rail row does not ask for you", row["needsInput"] is False and row["liveSession"] is False, row)
+
+    # A process that died with a question open and no SessionEnd.
+    qd = Path(tempfile.mkdtemp())
+    (qd / "question.json").write_text('{"question": "?"}')
+    st = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
+    dead = board.served_state(st, now, is_claude=lambda p: False)
+    check("a dead session is served without needs_input", dead["needs_input"] is False and dead["liveSession"] is False, dead)
+    check("serving does not mutate the state", st["needs_input"] is True and "liveSession" not in st)
+    check("a dead session serves no question", board.open_question(qd, st, now, is_claude=lambda p: False) is None)
+    alive = board.served_state(st, now, is_claude=lambda p: True)
+    check("a live session keeps needs_input", alive["needs_input"] is True and alive["liveSession"] is True, alive)
+    check("a live session serves its question",
+          board.open_question(qd, st, now, is_claude=lambda p: True) == '{"question": "?"}')
+    check("an empty state passes through", board.served_state({"empty": True}, now) == {"empty": True})
+
+    # A hand-edited pid must not break the rail for every session.
+    for bad in ("abc", [1], {"pid": 1}, "4242"):
+        try:
+            got = board.session_live({**live, "pid": bad}, now, is_claude=lambda p: p in {4242})
+        except Exception as e:
+            got = f"raised {type(e).__name__}"
+        check(f"a malformed pid {bad!r} is not live", got is False, got)
+    for bad in ("abc", [1], {"pid": 1}):
+        try:
+            got = (proc._ps_parent_of(bad), proc.is_claude(bad))
+        except Exception as e:
+            got = f"raised {type(e).__name__}"
+        check(f"proc tolerates a non-integer pid {bad!r}", got == (None, False), got)
+    pids = proc.claude_pids() if hasattr(proc, "claude_pids") else None
+    check("claude_pids() is a set of ints", isinstance(pids, set) and all(
+        isinstance(p, int) for p in pids), pids)
+
+    # The rail: one ps snapshot per poll, never one per session.
+    c2 = Conductor(PLUGIN, ws, "flag1111-0000-0000-0000-000000000000")
+    c2.fire(hook_event_name="SessionStart", source="startup")
+    c2.fire(hook_event_name="Notification", notification_type="permission_prompt", message="x")
+    (c2.dir / "question.json").write_text('{"question": "?"}')
+    check("replayed sessions record the pid from MAESTRO_CLAUDE_PID",
+          c2.state().get("pid") == int(ENV["MAESTRO_CLAUDE_PID"]), c2.state().get("pid"))
+    spawned, asked = [], []
+    real_run = subprocess.run
+
+    def no_ps(*a, **k):
+        spawned.append(a)
+        raise OSError("no ps in this test")
+
+    subprocess.run = no_ps
+    try:
+        dead_row = board.summarise(ws, c2.dir, is_claude=lambda p: asked.append(p) or False)
+        live_row = board.summarise(ws, c2.dir, is_claude=lambda p: True)
+    finally:
+        subprocess.run = real_run
+    check("summarise asks the injected is_claude once per row", len(asked) == 1, asked)
+    check("and spawns no ps of its own", not spawned, spawned)
+    check("a dead session with an open question does not ask for you on the rail",
+          dead_row and dead_row["needsInput"] is False and dead_row["liveSession"] is False, dead_row)
+    check("a live one with the same question does",
+          live_row and live_row["needsInput"] is True and live_row["liveSession"] is True, live_row)
+
+    roots = Path(tempfile.mkdtemp(prefix="maestro-roots-"))
+    for name, sid in (("alpha", "flag2222-0000-0000-0000-000000000000"),
+                      ("beta", "flag3333-0000-0000-0000-000000000000")):
+        repo = roots / name
+        (repo / ".claude").mkdir(parents=True)
+        Conductor(PLUGIN, repo, sid).fire(hook_event_name="SessionStart", source="startup")
+    bad = roots / "beta" / ".claude" / "maestro" / "flag3333" / "state.json"
+    st = json.loads(bad.read_text())
+    st["pid"] = [1]                                  # hand-edited
+    bad.write_text(json.dumps(st))
+    mangled = roots / "gamma" / ".claude" / "maestro" / "flag4444"
+    mangled.mkdir(parents=True)
+    (mangled / "state.json").write_text('{"nodes": ["not", "a", "dict"]}')
+    odd = roots / "delta" / ".claude" / "maestro" / "flag5555"
+    odd.mkdir(parents=True)
+    (odd / "state.json").write_text('{"nodes": {}, "updated": "yesterday"}')
+    snaps, real_pids, real_roots = [], getattr(proc, "claude_pids", None), os.environ.get("MAESTRO_ROOTS")
+    proc.claude_pids = lambda: snaps.append(1) or {int(ENV["MAESTRO_CLAUDE_PID"])}
+    os.environ["MAESTRO_ROOTS"] = str(roots / "none")
+    subprocess.run, spawned[:] = no_ps, []
+    try:
+        rows = board.all_orchestrations(roots)
+    except Exception as e:
+        rows = f"raised {type(e).__name__}: {e}"
+    finally:
+        subprocess.run = real_run
+        if real_pids is None:
+            del proc.claude_pids
+        else:
+            proc.claude_pids = real_pids
+        if real_roots is None:
+            os.environ.pop("MAESTRO_ROOTS", None)
+        else:
+            os.environ["MAESTRO_ROOTS"] = real_roots
+    by_repo = {Path(r["repo"]).name: r for r in rows} if isinstance(rows, list) else {}
+    check("all_orchestrations takes one claude_pids snapshot per call", snaps == [1], (snaps, rows))
+    check("and spawns no ps per session", not spawned, spawned)
+    check("the snapshot decides liveness", by_repo.get("alpha", {}).get("liveSession") is True, by_repo)
+    check("a ledger with a malformed pid is listed as not live, not an error",
+          by_repo.get("beta", {}).get("liveSession") is False, rows)
+    check("a ledger that cannot be summarised is skipped, the rest still listed",
+          "gamma" not in by_repo and {"alpha", "beta"} <= set(by_repo), sorted(by_repo))
+    check("a non-numeric `updated` does not break the rail's sort",
+          isinstance(by_repo.get("delta", {}).get("updated"), float), by_repo.get("delta"))
+
+
+def post_guard_case():
+    """The board's POST endpoints answer only a same-origin JSON request from
+    loopback: any page open in the browser could otherwise POST /api/spawn."""
+    print("\n  the board refuses cross-origin and non-JSON POSTs")
+    sys.path.insert(0, str(PLUGIN))
+    import board
+    import threading
+    import urllib.error
+    import urllib.request
+    from email.message import Message
+    from http.server import ThreadingHTTPServer
+
+    def hdrs(**kv):
+        m = Message()
+        for k, v in kv.items():
+            m[k.replace("_", "-")] = v
+        return m
+
+    allowed = getattr(board, "post_allowed", None)
+    if allowed is None:
+        check("board.post_allowed exists", False)
+        allowed = lambda *a: None
+    js = "application/json"
+    check("same-origin JSON is allowed",
+          allowed(hdrs(Content_Type=js, Origin="http://127.0.0.1:7717"), "127.0.0.1", 7717) is True)
+    check("localhost origin and a charset parameter are allowed",
+          allowed(hdrs(Content_Type="application/json; charset=utf-8",
+                       Origin="http://localhost:7717"), "::1", 7717) is True)
+    check("JSON with no Origin (curl) is allowed",
+          allowed(hdrs(Content_Type=js), "127.0.0.1", 7717) is True)
+    check("a foreign Origin is refused",
+          allowed(hdrs(Content_Type=js, Origin="https://evil.example"), "127.0.0.1", 7717) is False)
+    check("the board's origin on another port is refused",
+          allowed(hdrs(Content_Type=js, Origin="http://127.0.0.1:8080"), "127.0.0.1", 7717) is False)
+    check("Origin: null is refused",
+          allowed(hdrs(Content_Type=js, Origin="null"), "127.0.0.1", 7717) is False)
+    check("text/plain is refused", allowed(hdrs(Content_Type="text/plain"), "127.0.0.1", 7717) is False)
+    check("a form post is refused",
+          allowed(hdrs(Content_Type="application/x-www-form-urlencoded"), "127.0.0.1", 7717) is False
+          and allowed(hdrs(Content_Type="multipart/form-data; boundary=x"), "127.0.0.1", 7717) is False)
+    check("no Content-Type is refused", allowed(hdrs(), "127.0.0.1", 7717) is False)
+    check("a non-loopback client is refused",
+          allowed(hdrs(Content_Type=js, Origin="http://127.0.0.1:7717"), "192.168.1.20", 7717) is False)
+
+    # Through the real handler. /api/meta only: never POST /api/spawn in a test.
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), board.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def post(ctype=None, origin=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/meta", method="POST",
+                                     data=json.dumps({"id": "/nonexistent"}).encode())
+        if ctype:
+            req.add_header("Content-Type", ctype)
+        if origin:
+            req.add_header("Origin", origin)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    try:
+        st, body = post(js, f"http://127.0.0.1:{port}")
+        check("the dashboard's own request reaches the endpoint", st == 404, (st, body))
+        st, body = post(js)
+        check("a curl-style request reaches the endpoint", st == 404, (st, body))
+        st, body = post(js, "https://evil.example")
+        check("a foreign page gets 403 with the JSON error shape",
+              st == 403 and body.get("ok") is False and body.get("error"), (st, body))
+        st, body = post("text/plain", f"http://127.0.0.1:{port}")
+        check("a text/plain post gets 403", st == 403, (st, body))
+        st, body = post(None)
+        check("a form post (urllib's default type) gets 403", st == 403, (st, body))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def main():
     tokens_case()
     digest_case()
     handoff_case()
+    handoff_dir_case()
     handback_case()
     collide_case()
     workflow_case()
@@ -717,6 +1182,11 @@ def main():
     merge_key_case()
     cross_root_peer_case()
     scripts_dir_case()
+    description_case()
+    late_report_case()
+    prompt_hook_case()
+    stale_flag_case()
+    post_guard_case()
     print("\n  " + ("PASS" if not FAILURES else f"FAIL ({len(FAILURES)})"))
     return 1 if FAILURES else 0
 

@@ -23,6 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import proc
+
 # ── music ───────────────────────────────────────────────────────────────
 # AppleScript against whichever player is actually running. Silently absent on
 # anything but macOS, and never launches an app that is not already open.
@@ -192,8 +194,50 @@ def meta_of(d):
         return {}
 
 
-def summarise(repo, d):
-    """One rail item: what it is, who named it, and how it is doing."""
+def session_live(state, now, is_claude=proc.is_claude):
+    """Is this session still running? An ended session is not; one with a
+    recorded pid is live while that pid is still a claude process; an older
+    ledger with no pid counts as live for a day after its last event. A
+    hand-edited pid that is not an integer is not live."""
+    root = (state.get("nodes") or {}).get("root")
+    if isinstance(root, dict) and root.get("status") == "done":
+        return False
+    pid = state.get("pid")
+    if pid is not None:
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            return False
+        return bool(is_claude(pid))
+    updated = state.get("updated")
+    return isinstance(updated, (int, float)) and now - updated <= 86400
+
+
+def served_state(state, now, is_claude=proc.is_claude):
+    """A copy of `state` for the dashboard: marked with liveSession, and never
+    asking for the user when the session is not live. Nothing is written back."""
+    if not state or state.get("empty"):
+        return state
+    out = dict(state)
+    out["liveSession"] = session_live(state, now, is_claude)
+    if not out["liveSession"]:
+        out["needs_input"] = False
+    return out
+
+
+def open_question(d, state, now, is_claude=proc.is_claude):
+    """The text of the session's open question, or None when there is none or
+    the session is not live."""
+    if not session_live(state, now, is_claude):
+        return None
+    try:
+        return (Path(d) / "question.json").read_text()
+    except OSError:
+        return None
+
+
+def summarise(repo, d, is_claude=proc.is_claude):
+    """One rail item: what it is, who named it, and how it is doing.
+    `is_claude` decides liveness; the rail passes one built from a single
+    `ps` snapshot rather than paying a `ps` per session."""
     try:
         s = json.loads((d / "state.json").read_text())
     except (OSError, json.JSONDecodeError):
@@ -202,6 +246,10 @@ def summarise(repo, d):
     live = [n for n in nodes if n.get("status") in ("running", "spawning")]
     m = meta_of(d)
     q = (d / "question.json").is_file()
+    alive = session_live(s, time.time(), is_claude)
+    updated = s.get("updated")
+    if not isinstance(updated, (int, float)) or isinstance(updated, bool) or not updated:
+        updated = (d / "state.json").stat().st_mtime      # the rail sorts on it
     return {
         "id": str(d), "repo": str(repo), "repoName": repo.name,
         "session": s.get("session_id"),
@@ -213,17 +261,24 @@ def summarise(repo, d):
         "failed": sum(1 for n in nodes if n.get("status") == "failed"),
         "depth": max([n.get("depth", 0) for n in live], default=0),
         "lanes": len({n.get("lane") or n.get("id") for n in nodes}),
-        "needsInput": bool(s.get("needs_input")) or q,
-        "updated": s.get("updated") or (d / "state.json").stat().st_mtime,
+        "liveSession": alive,
+        "needsInput": alive and (bool(s.get("needs_input")) or q),
+        "updated": updated,
         "conductor": (s.get("nodes") or {}).get("root", {}).get("status"),
     }
 
 
 def all_orchestrations(extra=None):
+    # One process snapshot per poll: sessions killed without SessionEnd keep
+    # a pid forever, so a `ps` per session grows with every one of them.
+    snap = proc.claude_pids()
     out = []
     for repo in repos(extra):
         for d in sessions_in(repo):
-            row = summarise(repo, d)
+            try:
+                row = summarise(repo, d, is_claude=lambda p: p in snap)
+            except (AttributeError, TypeError, ValueError):
+                row = None          # a hand-edited ledger must not empty the rail
             if row:
                 out.append(row)
     out.sort(key=lambda r: (not r["needsInput"], -r["live"], -(r["updated"] or 0)))
@@ -292,21 +347,30 @@ def claude_bin():
     return "claude"
 
 
-def spawn_warp(repo, prompt, title=None, color="blue", new_window=False):
+def claude_command(prompt, env=None, binary="claude"):
+    """One shell line: `K=V` pairs (sorted, quoted), the binary, the quoted prompt."""
+    parts = [f"{k}={shlex.quote(str(v))}" for k, v in sorted((env or {}).items())]
+    parts.append(binary)
+    if prompt:
+        parts.append(shlex.quote(" ".join(str(prompt).split())))
+    return " ".join(parts)
+
+
+def spawn_warp(repo, prompt, title=None, color="blue", new_window=False, env=None,
+               slug=None):
     """Open a Warp tab via a Tab Config + the warp:// URI scheme.
 
     More robust than driving a terminal with AppleScript: Warp reads a TOML file
     we own, so there is no scripting dictionary to guess at. Parameters cannot
-    be passed through the URI, so the prompt is baked into the command.
+    be passed through the URI, so the prompt is baked into the command. The
+    config is named from `slug` when given, else from the title, so a caller
+    can own its file without changing the tab's visible title.
     """
     if sys.platform != "darwin":
         return {"ok": False, "error": "Warp spawning is macOS only"}
-    slug = slugify(title or Path(repo).name)
-    d = Path.home() / ".warp" / "tab_configs"
-    cmd = "claude"
-    if prompt:
-        one = " ".join(str(prompt).split())
-        cmd = "claude " + shlex.quote(one)
+    slug = slugify(slug or title or Path(repo).name)
+    d = proc.warp_tab_configs()
+    cmd = claude_command(prompt, env)
     toml = [
         f'name = {json.dumps(str(title or Path(repo).name))}',
         f'color = {json.dumps(WARP_COLOR.get(color, "blue"))}',
@@ -346,21 +410,21 @@ def pick_terminal():
     return "ghostty"
 
 
-def spawn(repo, prompt, title=None, color="blue", new_window=False):
+def spawn(repo, prompt, title=None, color="blue", new_window=False, env=None, slug=None):
     which = pick_terminal()
     if which == "warp":
-        res = spawn_warp(repo, prompt, title, color, new_window)
+        res = spawn_warp(repo, prompt, title, color, new_window, env, slug)
         if res.get("ok"):
             return {**res, "terminal": "warp"}
         # Warp is the default but should never be a dead end.
-        alt = spawn_ghostty(repo, prompt, title, new_window)
+        alt = spawn_ghostty(repo, prompt, title, new_window, env)
         return {**alt, "terminal": "ghostty",
                 "note": "Warp spawn failed, fell back to Ghostty: " + str(res.get("error"))}
-    res = spawn_ghostty(repo, prompt, title, new_window)
+    res = spawn_ghostty(repo, prompt, title, new_window, env)
     return {**res, "terminal": "ghostty"}
 
 
-def spawn_ghostty(repo, prompt, title=None, new_window=False):
+def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None):
     """Open a Ghostty tab in `repo` running `claude`, with `prompt` pre-typed.
 
     Ghostty 1.3+ AppleScript. `initial input` types the prompt but does NOT send
@@ -369,12 +433,16 @@ def spawn_ghostty(repo, prompt, title=None, new_window=False):
     """
     if sys.platform != "darwin":
         return {"ok": False, "error": "AppleScript spawning is macOS only"}
+    # The command stays the bare binary; with env it runs under /usr/bin/env.
+    command = claude_bin()
+    if env:
+        command = "/usr/bin/env " + claude_command(None, env, command)
     body = [
         'tell application "Ghostty"',
         "  activate",
         "  set cfg to new surface configuration",
         f"  set initial working directory of cfg to {osa_str(repo)}",
-        f"  set command of cfg to {osa_str(claude_bin())}",
+        f"  set command of cfg to {osa_str(command)}",
     ]
     if prompt:
         # One line, deliberately. `initial input` types into the prompt without
@@ -455,6 +523,27 @@ def read_state(root):
     return s
 
 
+LOOPBACK = ("127.0.0.1", "::1")
+
+
+def post_allowed(headers, client_ip: str, port: int) -> bool:
+    """May this POST change anything? Only from loopback, only as JSON, and
+    only from the board's own origin or from no browser page at all (curl).
+
+    Loopback alone is not enough: any web page open in the user's browser can
+    POST to 127.0.0.1. A cross-origin page cannot send `application/json`
+    without a preflight this server never answers, and its `Origin` names it.
+    """
+    if client_ip not in LOOPBACK:
+        return False
+    ctype = (headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    if ctype != "application/json":
+        return False
+    origin = headers.get("Origin")
+    return origin is None or origin in (f"http://127.0.0.1:{port}",
+                                        f"http://localhost:{port}")
+
+
 class Handler(BaseHTTPRequestHandler):
     root = Path(".")
 
@@ -485,7 +574,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/state":
             sid = q.get("id", [""])[0]
             data = state_by_id(sid) if sid else read_state(self.root)
-            return self._send(200, json.dumps(data, default=str))
+            return self._send(200, json.dumps(served_state(data, time.time()), default=str))
 
         if u.path == "/api/orchestrations":
             return self._send(200, json.dumps(
@@ -509,8 +598,9 @@ class Handler(BaseHTTPRequestHandler):
                         m = 0
                     if m != last:
                         last = m
-                        payload = json.dumps(
-                            state_by_id(sid) if sid else read_state(self.root), default=str)
+                        payload = json.dumps(served_state(
+                            state_by_id(sid) if sid else read_state(self.root),
+                            time.time()), default=str)
                         self.wfile.write(f"data: {payload}\n\n".encode())
                         self.wfile.flush()
                     else:
@@ -533,7 +623,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({
                 "name": "Maestro", "short_name": "Maestro",
                 "start_url": "/", "display": "standalone",
-                "background_color": "#12151b", "theme_color": "#12151b",
+                "background_color": "#0c0e12", "theme_color": "#0c0e12",
                 "icons": [{"src": "/icon.png", "sizes": "180x180", "type": "image/png"},
                           {"src": "/icon.png?size=512", "sizes": "512x512",
                            "type": "image/png", "purpose": "any maskable"}],
@@ -572,13 +662,12 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/question":
             sid = q.get("id", [""])[0]
             d = Path(sid) if sid else state_dir(self.root)
-            f = (d / "question.json") if d else None
-            if not f or not f.is_file():
-                return self._send(200, "null")
             try:
-                return self._send(200, f.read_text())
-            except OSError:
-                return self._send(200, "null")
+                s = json.loads((d / "state.json").read_text()) if d else {}
+            except (OSError, json.JSONDecodeError):
+                s = {}
+            text = open_question(d, s, time.time()) if d and s else None
+            return self._send(200, text if text is not None else "null")
 
         if u.path == "/api/dismiss":
             sid = q.get("id", [""])[0]
@@ -618,10 +707,13 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         # Everything below changes state on this machine. When the board is
         # served over --lan, only loopback may do it — a read-only dashboard on
-        # the Wi-Fi is fine, a remote "run this command" endpoint is not.
-        if self.client_address[0] not in ("127.0.0.1", "::1"):
+        # the Wi-Fi is fine, a remote "run this command" endpoint is not. And
+        # only the board's own page (or curl) may: see post_allowed.
+        if not post_allowed(self.headers, self.client_address[0],
+                            self.server.server_address[1]):
             return self._send(403, json.dumps(
-                {"ok": False, "error": "control actions are loopback-only"}))
+                {"ok": False, "error": "control actions are loopback-only, "
+                                       "same-origin JSON requests"}))
         try:
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or "{}")

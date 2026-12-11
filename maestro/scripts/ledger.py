@@ -256,7 +256,22 @@ def write_report(d, n, text):
         return n.get("report_path")
 
 
-def record_stop(n, payload, d, now):
+def mark_delivered(n, now, queued=False):
+    """The harness has the report. `queued` when the conductor's turn is still
+    open: a teammate's or background agent's report reaches the conductor only
+    when that turn ends, so until then it is queued, not delivered."""
+    if queued:
+        # The clock starts on entering `queued`; repeat stops inside one
+        # queue period keep it.
+        if n.get("report_status") != "queued":
+            n["queued_at"] = now
+        n["report_status"] = "queued"
+    else:
+        n["report_status"] = "delivered"
+        n.pop("queued_at", None)
+
+
+def record_stop(n, payload, d, now, queued=False):
     """Fold one SubagentStop into the node, keeping the best report seen.
 
     SubagentStop is not once per agent: it re-fires on every stop of the
@@ -298,10 +313,10 @@ def record_stop(n, payload, d, now):
                 n["result"] = handed[-1200:]
                 n["report_path"] = write_report(d, n, handed)
                 n["reported_at"] = n.get("reported_at") or now
-                n["report_status"] = "delivered"
+                mark_delivered(n, now, queued)
                 record_usage(n, tpath)
                 return
-        elif n.get("report_status") == "delivered":
+        elif n.get("report_status") in ("delivered", "queued"):
             return
 
     prior = n.get("result") or ""
@@ -331,7 +346,7 @@ def record_stop(n, payload, d, now):
         n["reported_at"] = n.get("reported_at") or now
 
     if delivered and (looks_like_report(msg) or not looks_like_report(best)):
-        n["report_status"] = "delivered"
+        mark_delivered(n, now, queued)
     elif substantive(best):
         # A report exists but the conductor did not get it. Say so out loud;
         # `reorchestrate.py` re-delivers it on the conductor's next turn.
@@ -437,7 +452,7 @@ def retired(n):
     """Has this agent already said what it came to say, or already stopped?"""
     if not n:
         return False
-    if n.get("report_status") in ("delivered", "recovered"):
+    if n.get("report_status") in ("delivered", "queued", "recovered"):
         return True
     return n.get("status") in ("done", "failed", "orphaned")
 
@@ -1252,12 +1267,22 @@ def apply(state, payload, d=None):
     if ev == "SessionStart":
         state["nodes"][ROOT]["status"] = "running"
         state["nodes"][ROOT]["started"] = now
+        # No turn is open at session start, whatever the last process left:
+        # Esc and a quit both end a turn without a Stop.
+        state["turn_open"] = False
+        try:
+            from proc import claude_pid
+            state["pid"] = claude_pid()
+        except Exception:
+            state["pid"] = None
 
     elif ev == "PreToolUse":
         tool = payload.get("tool_name") or ""
         ti = payload.get("tool_input") or {}
         me = whoami(state, payload)
         if tool in ("Agent", "Task"):
+            if me == ROOT:
+                state["turn_open"] = True
             # Authoritative parent link: this fires in the *caller*.
             atype = bare(ti.get("subagent_type") or ti.get("agentType")) or "agent"
             state["pending"].append({
@@ -1273,14 +1298,18 @@ def apply(state, payload, d=None):
             del state["pending"][:-64]
         else:
             n = state["nodes"][me]
+            if me == ROOT:
+                state["turn_open"] = True
             n["last_tool"] = tool
             n["in_tool_since"] = now     # a long Bash call is not a stall
             if tool == "Bash":
-                n["description"] = (ti.get("description") or ti.get("command") or "")[:120]
+                n["activity"] = (ti.get("description") or ti.get("command") or "")[:120]
 
     elif ev in ("PostToolUse", "PostToolUseFailure"):
         me = whoami(state, payload)
         n = state["nodes"][me]
+        if me == ROOT:
+            state["turn_open"] = True
         tool = payload.get("tool_name") or "?"
         n.pop("in_tool_since", None)
         n["tools"][tool] = n["tools"].get(tool, 0) + 1
@@ -1341,7 +1370,9 @@ def apply(state, payload, d=None):
             n = next((v for v in state["nodes"].values()
                       if v["type"] == canon_type(atype) and v["status"] == "running"), None)
         if n:
-            record_stop(n, payload, d, now)
+            record_stop(n, payload, d, now, queued=bool(
+                state.get("turn_open")
+                and (n.get("background") or n["id"] in state.get("teammates", {}))))
 
     elif ev == "WorktreeCreate":
         name = payload.get("name") or payload.get("worktree") or "?"
@@ -1374,25 +1405,64 @@ def apply(state, payload, d=None):
         # the moment the idle frame is written, so it is the earliest point at
         # which a stale one can be taken back out.
         who = payload.get("teammate_name")
+        # "Just marked" needs an id to mark; an older payload without one marks nothing.
+        aid = payload.get("agent_id")
+        fresh = bool(aid) and str(aid) not in (state.get("teammates") or {})
         mark_teammate(state, payload.get("agent_id"), payload.get("team_name"))
         n = next((v for v in state["nodes"].values() if v.get("name") == who), None)
         if n:
             n["idle_at"] = now
+            # The stop can precede the teammate mark: it was recorded delivered,
+            # but the conductor's turn has not ended since.
+            handed = max(float(state.get("root_stop_at") or 0), float(state.get("prompt_at") or 0))
+            if (fresh and n.get("report_status") == "delivered" and state.get("turn_open")
+                    and float(n.get("reported_at") or 0) > handed):
+                n["report_status"] = "queued"
+                n["queued_at"] = n.get("reported_at")
 
     elif ev == "Stop":
         state["nodes"][ROOT]["status"] = "idle"
         state["needs_input"] = False
+        state["turn_open"] = False
+        state["root_stop_at"] = now
+        for v in state["nodes"].values():
+            if v.get("report_status") == "queued":
+                v["report_status"] = "delivered"
+                v.pop("queued_at", None)
         # The conductor's own spend, from its own transcript. Sidechain
         # records are skipped — each subagent is counted from its own file.
         record_usage(state["nodes"][ROOT], payload.get("transcript_path"),
                      key="usage_size_self")
 
+    elif ev == "UserPromptSubmit":
+        # The user's message opens a new turn, and the harness hands queued
+        # frames over with it. After Esc no Stop fires, so this is the only
+        # hand-over a report queued behind an interrupted turn gets.
+        if not payload.get("agent_id"):
+            state["turn_open"] = True
+            state["prompt_at"] = now
+            for v in state["nodes"].values():
+                if v.get("report_status") == "queued":
+                    v["report_status"] = "delivered"
+                    v.pop("queued_at", None)
+
     elif ev == "SessionEnd":
         state["nodes"][ROOT]["status"] = "done"
         state["nodes"][ROOT]["ended"] = now
+        state["needs_input"] = False
+        if d is not None:
+            try:
+                (Path(d) / "question.json").unlink()
+            except OSError:
+                pass
         for n in state["nodes"].values():
             if n["status"] == "running" and n["id"] != ROOT:
                 n["status"] = "orphaned"
+            # The conductor never received a report still queued behind its
+            # last turn; on resume the re-check hands it over as recovered.
+            if n.get("report_status") == "queued":
+                n["report_status"] = "recovered"
+                n.pop("queued_at", None)
 
     # Freshness — the re-orchestrator uses this to spot stalled agents.
     if ev in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "SubagentStart"):
@@ -1455,6 +1525,12 @@ def event_line(payload, limit=20000):
     bulky free-text fields instead; the envelope always stays parseable.
     """
     rec = {"at": time.time(), **payload}
+    # What the user typed is theirs: the log keeps its length, never its text.
+    # Nothing reads it, and /api/events serves this file as-is.
+    if rec.get("hook_event_name") == "UserPromptSubmit" and "prompt" in rec:
+        p = rec.pop("prompt")
+        if p is not None:
+            rec["prompt_len"] = len(p if isinstance(p, str) else json.dumps(p, default=str))
     line = json.dumps(rec, default=str)
     if len(line) <= limit:
         return line
@@ -1631,6 +1707,10 @@ def main():
             caffeinate(d, state, payload.get("hook_event_name") or "")
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
+    if payload.get("hook_event_name") == "UserPromptSubmit":
+        # Silent and exit 0, always: this event's stdout is added to the
+        # user's prompt, and exit 2 would block the prompt.
+        return 0
     if payload.get("hook_event_name") == "SessionStart" and not payload.get("agent_id"):
         # Output styles get no ${CLAUDE_PLUGIN_ROOT} and the Bash tool has no
         # such variable, so the conductor learns the scripts' real path here.

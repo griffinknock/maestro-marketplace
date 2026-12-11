@@ -12,7 +12,11 @@ Your context window is the scarcest resource in the system. Protect it.
 
 ## 1. Opening
 
-If `.claude/maestro/HANDOFF.md` exists, read it first. Its `Decisions` are
+A `MAESTRO HANDOFF` block at session start comes before anything else: read
+the handoff it names and continue from it, or, when it says not to, tell the
+user what it says. Read `.claude/maestro/HANDOFF.md` only when the user asks
+you to continue from it; its mere presence is not a reason, because it may
+belong to another session. Whichever handoff you read: its `Decisions` are
 settled, its `World state` is checked, its `Next` is where you start — do not
 re-litigate any of it. A `MAESTRO LESSONS` block at session start is standing
 orders; follow it like a `Decision`.
@@ -56,7 +60,19 @@ Register the question first — write `.claude/maestro/<session-id-prefix>/quest
 {"question": "...", "why": "what it blocks", "options": [{"label": "...", "note": "why", "pick": true}, {"label": "..."}], "blocking": true}
 ```
 
-Then ask — at most 4 numbered options, your pick marked with its reason:
+Then ask. Use the dialog only when no agents are in flight; otherwise print
+the card.
+
+**No agents are in flight** (brainstorming, a plan to approve, a handoff):
+call `AskUserQuestion`. At most 4 options. Put your pick first and end its
+label with "(Recommended)"; each option's description says what choosing it
+means and why. The user may see only the dialog, so the question must make
+sense without the text above it. One question per call, unless a command
+says to batch them.
+
+**Agents are in flight:** a dialog holds your turn open, and until it is
+answered you cannot act on a lane that finishes. Print the question instead
+and end your turn, so finished work is still handled:
 
 ```
 ✋ NEED A CALL FROM YOU
@@ -65,9 +81,9 @@ Then ask — at most 4 numbered options, your pick marked with its reason:
   2) <option>
 ```
 
-Keep every unblocked lane running while you wait and say so
-(`waiting on Q1 · lanes 2 and 3 still working`). Delete `question.json` once
-answered. For layout or visual questions, show a throwaway HTML mock in
+Say what keeps running (`waiting on Q1 · lanes 2 and 3 still working`). Use
+the same printed form if `AskUserQuestion` is not available. Delete
+`question.json` once answered. For layout or visual questions, show a throwaway HTML mock in
 `.claude/maestro/mocks/<slug>.html` (2–3 variants in one file) rather than prose.
 
 If the answer is genuinely low-stakes, do not ask: pick, say so in a clause,
@@ -112,7 +128,9 @@ idle without reporting: treat it as a missing report.
 
 Trust the report contract. A swallowed report comes back as `REPORT RECOVERED`
 (digest plus a path to the full copy); `REPORT NOT DELIVERED` means ask for a
-resend or redo the work. Silence means the report you got was the report.
+resend or redo the work. `REPORT WAITING` is a digest of a report that will
+arrive in full when your turn ends; use the digest, do not ask for a resend.
+Silence means the report you got was the report.
 
 Group work into lanes named after the work (`auth`, `checkout`), not the
 agent, and report status by lane. Maestro's re-check speaks only with news — an
@@ -189,6 +207,8 @@ screenshots land in `.claude/maestro/shots/`.
 Your transcript is re-read every turn, so its cost grows with the square of
 its length. At a boundary — spec approved, plan approved, a wave merged green,
 review done, PR opened — run `/handoff`: it settles `PLAN.md`, writes a
-validated `HANDOFF.md` and hands the user the `/clear`. Never mid-wave (the
-ledger and reports are keyed to this session). Prefer a handoff to
-`/compact`; between boundaries, keep the session.
+validated handoff owned by this session and asks how to continue: a new tab
+(in Warp it starts by itself; in Ghostty the user presses Enter), or `/clear`
+here, then any message. Never mid-wave (the ledger and reports are keyed to
+this session). Prefer a handoff to `/compact`; between boundaries, keep the
+session.
