@@ -912,7 +912,7 @@ def late_report_case():
 
 def prompt_hook_case():
     """ledger.py on UserPromptSubmit: silent on stdout (a prompt hook's stdout
-    joins the user's prompt), exit 0, and the prompt is not stored in full."""
+    joins the user's prompt), exit 0, and only the prompt's length is stored."""
     print("\n  UserPromptSubmit is recorded silently")
     ws = workspace()
     c = Conductor(PLUGIN, ws, "prmt0000-0000-0000-0000-000000000000")
@@ -929,11 +929,14 @@ def prompt_hook_case():
     lines = [json.loads(x) for x in (c.dir / "events.jsonl").read_text().splitlines()]
     prompts = [x for x in lines if x.get("hook_event_name") == "UserPromptSubmit"]
     check("both prompts were logged", len(prompts) == 2, len(prompts))
-    check("the events log keeps at most 200 characters of a prompt",
-          prompts and all(len(x.get("prompt") or "") <= 200 for x in prompts),
-          [len(x.get("prompt") or "") for x in prompts])
-    check("and never the whole prompt",
-          long_prompt not in (c.dir / "events.jsonl").read_text())
+    check("the events log keeps no prompt text",
+          prompts and all("prompt" not in x for x in prompts),
+          [sorted(x) for x in prompts])
+    check("only the prompt's length",
+          prompts and all(x.get("prompt_len") == len(long_prompt) for x in prompts),
+          [x.get("prompt_len") for x in prompts])
+    check("and not even a head of it",
+          "please keep this private" not in (c.dir / "events.jsonl").read_text())
     hooks = json.loads((PLUGIN.parent / "hooks" / "hooks.json").read_text())["hooks"]
     cmds = [h["command"] for e in hooks.get("UserPromptSubmit", []) for h in e["hooks"]]
     check("hooks.json wires ledger.py to UserPromptSubmit",

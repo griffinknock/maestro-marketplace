@@ -1525,10 +1525,12 @@ def event_line(payload, limit=20000):
     bulky free-text fields instead; the envelope always stays parseable.
     """
     rec = {"at": time.time(), **payload}
-    # What the user typed is theirs: the log keeps a short head, never the whole.
-    if rec.get("hook_event_name") == "UserPromptSubmit" and rec.get("prompt") is not None:
-        p = rec["prompt"]
-        rec["prompt"] = (p if isinstance(p, str) else json.dumps(p, default=str))[:200]
+    # What the user typed is theirs: the log keeps its length, never its text.
+    # Nothing reads it, and /api/events serves this file as-is.
+    if rec.get("hook_event_name") == "UserPromptSubmit" and "prompt" in rec:
+        p = rec.pop("prompt")
+        if p is not None:
+            rec["prompt_len"] = len(p if isinstance(p, str) else json.dumps(p, default=str))
     line = json.dumps(rec, default=str)
     if len(line) <= limit:
         return line
