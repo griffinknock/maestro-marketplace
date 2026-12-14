@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -289,6 +290,143 @@ check("history does not list the projects folder when transcripts are at their r
       len(scans) == 0, len(scans))
 check("history makes a small constant number of lstat calls per session",
       len(lstats) <= 6 * N, len(lstats) / N)
+
+# ── Resume: a guarded endpoint that opens a terminal on an old session ──
+check("args go between the binary and the prompt", board.claude_command("go", None, "claude", ["--resume", "abc"]) == "claude --resume abc go")
+check("args are quoted", board.claude_command(None, args=["--resume", "a b"]) == "claude --resume 'a b'")
+check("no args, as before", board.claude_command("go on", {"K": "v"}) == "K=v claude 'go on'")
+check("a quoted arg cannot break out", board.claude_command(None, args=["--resume", "x; rm -rf ~"]) == "claude --resume 'x; rm -rf ~'")
+
+R_OK = "9999bb01-0000-0000-0000-000000000000"        # ended, resumable, cwd is a real dir with shell characters
+R_GONECWD = "9999bb02-0000-0000-0000-000000000000"   # ended, resumable, cwd no longer exists
+R_EVIL = "9999bb03-0000-0000-0000-000000000000"      # session id holds shell characters
+R_NOSESSIONFOLDER = "9999bb04-0000-0000-0000-000000000000"
+R_ELSE = "9999bb05-0000-0000-0000-000000000000"      # in a repo the board does not watch
+R_NL = "9999bb06-0000-0000-0000-000000000000"        # session id ends in a newline
+R_FILECWD = "9999bb07-0000-0000-0000-000000000000"   # cwd is a symlink to a directory
+
+
+def edit(d, **kw):
+    st = json.loads((d / "state.json").read_text())
+    st.update(kw)
+    (d / "state.json").write_text(json.dumps(st))
+    return d
+
+
+liveA_dir, dead_gone_dir, ended_dir = liveA, gone, ended
+shell_cwd = Path(tempfile.mkdtemp(prefix="maestro-history-cwd-")) / "a;b $(c)"
+shell_cwd.mkdir()
+ok_dir = edit(session(R_OK, {}, pid=222, root_status="done", ended=now - 10), cwd=str(shell_cwd))
+gone_cwd_dir = edit(session(R_GONECWD, {}, pid=222), cwd=str(root / "no-such-dir"))
+evil_dir = edit(session(R_EVIL, {}, pid=222), session_id="x; rm -rf ~")
+nl_dir = edit(session(R_NL, {}, pid=222), session_id=R_NL + "\n")
+link_cwd = root / "linkcwd"
+os.symlink(shell_cwd, link_cwd)
+link_cwd_dir = edit(session(R_FILECWD, {}, pid=222), cwd=str(link_cwd))
+link_dir = base / LINKED[:8]
+newline_dir = base / (NEWLINE[:8] + "\n")
+notes_dir = base / "notes"
+# a repo the board does not watch
+other_repo = Path(tempfile.mkdtemp(prefix="maestro-history-other-")) / "far"
+elsewhere_dir = other_repo / ".claude" / "maestro" / R_ELSE[:8]
+elsewhere_dir.mkdir(parents=True)
+(elsewhere_dir / "state.json").write_text(json.dumps({
+    "session_id": R_ELSE, "cwd": str(other_repo), "updated": now, "pid": 222,
+    "transcript": str(home / ".claude" / "projects" / "p" / f"{ENDED}.jsonl"),
+    "nodes": {"root": {"id": "root", "status": "done"}}}))
+# a `nosessio` folder that does carry a real-looking id and transcript
+r3 = root / "third"
+(r3 / ".git").mkdir(parents=True)
+nosess_dir = r3 / ".claude" / "maestro" / "nosessio"
+nosess_dir.mkdir(parents=True)
+t = home / ".claude" / "projects" / "p" / f"{R_NOSESSIONFOLDER}.jsonl"
+t.write_text("{}\n")
+(nosess_dir / "state.json").write_text(json.dumps({
+    "session_id": R_NOSESSIONFOLDER, "cwd": str(r3), "updated": now, "pid": 222, "transcript": str(t),
+    "nodes": {"root": {"id": "root", "status": "done"}}}))
+# a ledger that is not ledger-shaped
+shapeless = base / "7e7e7e7e"
+shapeless.mkdir()
+(shapeless / "state.json").write_text(json.dumps({"session_id": ENDED, "transcript": str(home / ".claude/projects/p" / f"{ENDED}.jsonl")}))
+
+roots = [repo, r3]
+nobody = lambda p: False
+rt = lambda d, live=nobody, rs=roots: board.resume_target(str(d), rs, now, live, home)
+st, p = rt(ended_dir)
+check("an ended, resumable session can be resumed", st == 200 and p["ok"] is True and p["session"] == ENDED and p["cwd"] == repo and p["repo"] == repo, (st, p))
+check("its name is the one the rail shows", p["name"] == "shop", p)
+check("a live one cannot", rt(liveA_dir, lambda q: True)[0] == 409)
+check("a live one says why", rt(liveA_dir, lambda q: True)[1] == {"ok": False, "error": "that session is still running"})
+check("one with no transcript cannot", rt(dead_gone_dir)[0] == 410)
+check("it says its transcript is gone", rt(dead_gone_dir)[1]["error"] == "its transcript is gone; it can no longer be resumed")
+check("an unknown id is 404", rt(repo / ".claude/maestro/nope")[0] == 404)
+check("an id that is no path at all is 404", all(board.resume_target(x, roots, now, nobody, home)[0] in (400, 403, 404)
+      for x in ("", "nope", "a\0b", None, 7, ["x"], {"a": 1})))
+check("a folder outside the watched roots is refused", rt(elsewhere_dir)[0] == 403)
+check("a path that climbs out of a watched repo is refused", rt(repo / ".claude/maestro" / ".." / ".." / ".." / "shop" / ".claude/maestro" / ENDED[:8])[0] in (403, 404))
+check("a folder that is not under .claude/maestro is refused", rt(repo)[0] in (403, 404))
+check("a session id with shell characters is refused", rt(evil_dir)[0] == 400)
+check("a session id ending in a newline is refused", rt(nl_dir)[0] == 400)
+check("a symlinked session folder is refused", rt(link_dir)[0] in (403, 404))
+check("a folder whose name is not a session name is refused", rt(notes_dir)[0] in (403, 404) and rt(newline_dir)[0] in (403, 404))
+check("the nosessio folder is never resumed", rt(nosess_dir)[0] in (400, 403, 404))
+check("a ledger that is not ledger-shaped is refused", rt(shapeless)[0] in (400, 404))
+st, p = rt(gone_cwd_dir)
+check("a vanished cwd falls back to the repo", st == 200 and p["cwd"] == repo, (st, p))
+st, p = rt(link_cwd_dir)
+check("a cwd that is a symlink falls back to the repo", st == 200 and p["cwd"] == repo, (st, p))
+st, p = rt(ok_dir)
+check("a real cwd is used unchanged", st == 200 and p["cwd"] == shell_cwd and isinstance(p["cwd"], Path), (st, p))
+check("a malformed ledger does not raise", rt(base / BADEND[:8])[0] in (400, 404, 409, 410))
+
+# through the server, with the terminal spawner replaced by a recorder
+spawned = []
+real_spawn = board.spawn
+board.spawn = lambda repo_, prompt, **kw: (spawned.append((repo_, prompt, kw)), {"ok": True, "terminal": "test"})[1]
+srv = ThreadingHTTPServer(("127.0.0.1", 0), board.Handler)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
+def post(path, obj, origin=None, ctype="application/json"):
+    h = {"Content-Type": ctype}
+    if origin:
+        h["Origin"] = origin
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(obj).encode(), headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode() or "{}")
+
+
+try:
+    st, body = post("/api/resume", {"id": str(ended_dir)})
+    check("resume spawns claude --resume in the session's cwd", st == 200 and spawned == [
+        (repo, None, {"title": "shop", "slug": f"resume-{ENDED[:8]}", "args": ["--resume", ENDED]})], (st, spawned))
+    check("a refused resume spawns nothing", post("/api/resume", {"id": str(liveA_dir)})[0] == 409 and len(spawned) == 1, spawned)
+    for what, d in (("a missing folder", repo / ".claude/maestro/nope"), ("an unwatched folder", elsewhere_dir),
+                    ("a gone transcript", dead_gone_dir), ("a bad session id", evil_dir),
+                    ("a symlinked folder", link_dir), ("nosessio", nosess_dir), ("a newline name", newline_dir)):
+        before = len(spawned)
+        st, _ = post("/api/resume", {"id": str(d)})
+        check(f"{what} is refused and spawns nothing", st in (400, 403, 404, 410) and len(spawned) == before, (st, spawned))
+    before = len(spawned)
+    check("a body with no id spawns nothing", post("/api/resume", {})[0] in (400, 404) and post("/api/resume", {"id": 7})[0] in (400, 404)
+          and len(spawned) == before)
+    check("a foreign origin cannot resume", post("/api/resume", {"id": str(ended_dir)}, origin="http://evil.example")[0] == 403 and len(spawned) == before)
+    check("a form post cannot resume", post("/api/resume", {"id": str(ended_dir)}, ctype="text/plain")[0] == 403 and len(spawned) == before)
+    st, body = post("/api/resume", {"id": str(ok_dir)})
+    rp, rprompt, rkw = spawned[-1]
+    check("a cwd with shell characters reaches spawn as a path, unchanged", st == 200 and rp == shell_cwd
+          and isinstance(rp, Path) and str(rp) == str(shell_cwd), (st, spawned[-1]))
+    check("and appears nowhere in the arguments", all(str(shell_cwd) not in a and "$(c)" not in a and ";" not in a for a in rkw["args"])
+          and rprompt is None and rkw["args"] == ["--resume", R_OK], rkw)
+    board.spawn = lambda *a, **k: {"ok": False, "error": "no terminal"}
+    check("a terminal that fails is a 500", post("/api/resume", {"id": str(ended_dir)})[0] == 500)
+finally:
+    srv.shutdown()
+    board.spawn = real_spawn
 
 print()
 if FAILURES:

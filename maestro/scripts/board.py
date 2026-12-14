@@ -13,6 +13,7 @@ import json
 import math
 import mimetypes
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -26,7 +27,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import proc
-from retention import SESSION_DIR, last_update, resumable, session_live  # noqa: F401  (board.session_live stays a name)
+from retention import SESSION_DIR, _read_state, last_update, resumable, session_live  # noqa: F401  (board.session_live stays a name)
 
 # ── music ───────────────────────────────────────────────────────────────
 # AppleScript against whichever player is actually running. Silently absent on
@@ -458,17 +459,19 @@ def claude_bin():
     return "claude"
 
 
-def claude_command(prompt, env=None, binary="claude"):
-    """One shell line: `K=V` pairs (sorted, quoted), the binary, the quoted prompt."""
+def claude_command(prompt, env=None, binary="claude", args=()):
+    """One shell line: `K=V` pairs (sorted, quoted), the binary, the quoted
+    arguments, the quoted prompt."""
     parts = [f"{k}={shlex.quote(str(v))}" for k, v in sorted((env or {}).items())]
     parts.append(binary)
+    parts.extend(shlex.quote(str(a)) for a in (args or ()))
     if prompt:
         parts.append(shlex.quote(" ".join(str(prompt).split())))
     return " ".join(parts)
 
 
 def spawn_warp(repo, prompt, title=None, color="blue", new_window=False, env=None,
-               slug=None):
+               slug=None, args=None):
     """Open a Warp tab via a Tab Config + the warp:// URI scheme.
 
     More robust than driving a terminal with AppleScript: Warp reads a TOML file
@@ -481,7 +484,7 @@ def spawn_warp(repo, prompt, title=None, color="blue", new_window=False, env=Non
         return {"ok": False, "error": "Warp spawning is macOS only"}
     slug = slugify(slug or title or Path(repo).name)
     d = proc.warp_tab_configs()
-    cmd = claude_command(prompt, env)
+    cmd = claude_command(prompt, env, args=args)
     toml = [
         f'name = {json.dumps(str(title or Path(repo).name))}',
         f'color = {json.dumps(WARP_COLOR.get(color, "blue"))}',
@@ -521,21 +524,22 @@ def pick_terminal():
     return "ghostty"
 
 
-def spawn(repo, prompt, title=None, color="blue", new_window=False, env=None, slug=None):
+def spawn(repo, prompt, title=None, color="blue", new_window=False, env=None, slug=None,
+          args=None):
     which = pick_terminal()
     if which == "warp":
-        res = spawn_warp(repo, prompt, title, color, new_window, env, slug)
+        res = spawn_warp(repo, prompt, title, color, new_window, env, slug, args)
         if res.get("ok"):
             return {**res, "terminal": "warp"}
         # Warp is the default but should never be a dead end.
-        alt = spawn_ghostty(repo, prompt, title, new_window, env)
+        alt = spawn_ghostty(repo, prompt, title, new_window, env, args)
         return {**alt, "terminal": "ghostty",
                 "note": "Warp spawn failed, fell back to Ghostty: " + str(res.get("error"))}
-    res = spawn_ghostty(repo, prompt, title, new_window, env)
+    res = spawn_ghostty(repo, prompt, title, new_window, env, args)
     return {**res, "terminal": "ghostty"}
 
 
-def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None):
+def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None, args=None):
     """Open a Ghostty tab in `repo` running `claude`, with `prompt` pre-typed.
 
     Ghostty 1.3+ AppleScript. `initial input` types the prompt but does NOT send
@@ -546,8 +550,10 @@ def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None):
         return {"ok": False, "error": "AppleScript spawning is macOS only"}
     # The command stays the bare binary; with env it runs under /usr/bin/env.
     command = claude_bin()
-    if env:
-        command = "/usr/bin/env " + claude_command(None, env, command)
+    if env or args:
+        command = claude_command(None, env, command, args)
+        if env:
+            command = "/usr/bin/env " + command
     body = [
         'tell application "Ghostty"',
         "  activate",
@@ -598,6 +604,64 @@ def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None):
         return {"ok": True}
     except (OSError, subprocess.SubprocessError) as e:
         return {"ok": False, "error": str(e)[:300], "script": script}
+
+
+SESSION_ID = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,63}$")
+
+
+def _refuse(code, error):
+    return code, {"ok": False, "error": error}
+
+
+def resume_target(body_id, roots, now, is_claude, home=None):
+    """May this session folder be resumed, and where? A pure check: (HTTP status,
+    payload). Only a real (non-symlink) `<repo>/.claude/maestro/<8 hex>` of a
+    watched repo, whose ledger is ledger-shaped, whose session id is plain hex,
+    that is not live and whose transcript is still there."""
+    if not isinstance(body_id, str) or not body_id or "\0" in body_id:
+        return _refuse(400, "no session given")
+    d = Path(body_id)
+    if not d.is_absolute() or ".." in d.parts:
+        return _refuse(404, "unknown session")
+    try:
+        if d.is_symlink() or not d.is_dir():
+            return _refuse(404, "unknown session")
+        repo = d.parent.parent.parent                  # <repo>/.claude/maestro/<id>
+        if d.parent.name != "maestro" or d.parent.parent.name != ".claude":
+            return _refuse(403, "that folder is outside the watched roots")
+        real_repo = repo.resolve()
+        watched = {Path(r).resolve() for r in roots}
+        if real_repo not in watched or d.resolve() != real_repo / ".claude" / "maestro" / d.name:
+            return _refuse(403, "that folder is outside the watched roots")
+        if not SESSION_DIR.fullmatch(d.name):
+            return _refuse(404, "unknown session")
+        state = _read_state(d)
+        if state is None:
+            return _refuse(404, "unknown session")
+        sid = state.get("session_id")
+        if d.name == "nosessio" or not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+            return _refuse(400, "that session has no usable session id")
+        try:
+            live = session_live(state, now, is_claude)
+        except (ValueError, TypeError, ArithmeticError, RecursionError, OSError):
+            live = True                                # in doubt: do not open a second copy
+        if live:
+            return _refuse(409, "that session is still running")
+        try:
+            can = resumable(state, home)
+        except (ValueError, TypeError, ArithmeticError, RecursionError, OSError):
+            can = False
+        if not can:
+            return _refuse(410, "its transcript is gone; it can no longer be resumed")
+        cwd = repo
+        c = state.get("cwd")
+        if isinstance(c, str) and c and "\0" not in c and os.path.isabs(c) \
+                and os.path.isdir(c) and not os.path.islink(c):
+            cwd = Path(c)
+        return 200, {"ok": True, "repo": repo, "cwd": cwd, "session": sid,
+                     "name": _row(repo, d, state, False, now)["name"]}
+    except (OSError, ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+        return _refuse(404, "unknown session")
 
 
 def find_root(start):
@@ -861,6 +925,17 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
             return self._send(200 if res.get("ok") else 500, json.dumps(res))
+
+        if u.path == "/api/resume":
+            snap = proc.claude_pids()
+            roots = [*repos(self.root), self.root]
+            code, t = resume_target(body.get("id") if isinstance(body, dict) else None,
+                                    roots, time.time(), lambda p: p in snap)
+            if code != 200:
+                return self._send(code, json.dumps(t, default=str))
+            res = spawn(t["cwd"], None, title=t["name"][:60], slug=f"resume-{t['session'][:8]}",
+                        args=["--resume", t["session"]])
+            return self._send(200 if res.get("ok") else 500, json.dumps(res, default=str))
 
         if u.path == "/api/meta":
             d = Path(str(body.get("id") or ""))
