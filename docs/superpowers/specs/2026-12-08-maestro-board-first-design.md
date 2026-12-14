@@ -59,6 +59,8 @@ the rules, skills and context each agent needs are set up once and stick.
 - Approval cards that show a raw command with no plain-language line.
 - Any mutating endpoint reachable from another machine.
 - Breaking or slowing terminal sessions.
+- Anything on the board that does not say what the work is doing right now:
+  stats, counters, or panels added for their own sake. (Added 2026-12-14.)
 
 ## 4. Constraints (checked during brainstorming)
 
@@ -224,23 +226,43 @@ build step. The look gets its own high-fidelity mockup, approved by Griffin
 before it is built, and a `visual-reviewer` pass against that mockup after.
 Light and dark.
 
-**Side rail.** Collapsed: a strip of icons. Each project gets a colour and a
-two-letter icon, assigned automatically and stably from its name; each live
-session wears its project's icon plus one marker: running, needs you (with a
-count), failed, ready to hand off. Hover shows name, one-line state, lanes,
-tokens, elapsed. Expanded: names grouped under their project with a one-line
-status, then *History* (finished sessions, folded, paged), *New session*,
-*Setup*. Rename and recolour from the expanded list.
+**The board is a current view** (revised 2026-12-14, from Griffin's notes and
+`2026-12-14-board-current-view-design.md`, which this stage builds on). It
+shows the work in progress and nothing else: "keep it simple and insightful
+and pertinent to what a user would be working on. No distractions." Every
+element must answer "what is happening in my work right now". That design
+lands first: it makes the rail live-only, gives each session one line saying
+what it is working on, deletes ended sessions that can no longer be resumed,
+and adds the separate History view. Stage 2 restyles what it leaves and adds
+Home, the session view and the thread map.
 
-**Home: Needs you.** One list across every session: open questions, plans
-awaiting approval, sessions ready to hand off, failures the re-check has
-reported. Beside it, *Running now*, grouped by project. For terminal sessions
-a card shows the question and says where to answer it.
+**Side rail.** Live sessions only, any that need you first. Collapsed: a
+strip of icons. Each project gets a colour and a two-letter icon, assigned
+automatically and stably from its name; each session wears its project's icon
+plus one marker: running, needs you (with a count), failed, ready to hand
+off. Hover shows the session's name and its one line. Expanded: names grouped
+under their project, each with its one line. At the foot: *History (N)*,
+*New session*, *Setup*. Rename and recolour from the expanded list. When
+nothing is live the rail says so and points at History.
+
+**History.** A separate view, not part of the rail: the ended sessions that
+can still be resumed, newest first, each with its name, project, when it
+ended, its one line, and **Resume**. Selecting one shows its recorded thread
+map.
+
+**Home: Needs you.** One list across every live session: open questions,
+plans awaiting approval, sessions ready to hand off, failures the re-check
+has reported. Beside it, *Working now*: each live session with its one line.
+No totals, token counts or timers. When nothing needs you, Home says so in
+one line and shows only *Working now*. For terminal sessions a card shows the
+question and says where to answer it.
 
 **Session view.** Header with the progress strip (Spec, Plan, Build n of m,
 Review, Ship). Tabs: *Conversation* (Stage 3; for a terminal session, a
 read-only activity view), *Workflow*, *Mockups*. Right column: *The team*,
-lanes with their agents, and what happens at the next milestone.
+lanes with their agents and what each is doing, and what happens at the next
+milestone. Token spend and elapsed time are not shown here; they are one
+click away on an agent (its report) and belong to the Stage 5 budget page.
 
 **Workflow: the thread map.** Time runs left to right. The top line is the
 user and conductor. Each lane forks from it at dispatch, its agents are
@@ -260,10 +282,11 @@ so its link always works. In a terminal session the conductor asks once, at
 the first dispatch: open, not now, always for this project, never. The answer
 is saved per project.
 
-**Done when:** every current board capability still works; the 246 existing
-sessions load without the rail becoming unusable; the thread map draws a
-recorded multi-lane session from `tests/` fixtures correctly; the approved
-mockup and the built board match.
+**Done when:** the capabilities the current-view design keeps still work
+(live rail, History and Resume, questions, screenshots, spawning); nothing on
+any screen fails the "what is happening in my work right now" test; the
+thread map draws a recorded multi-lane session from `tests/` fixtures
+correctly; the approved mockup and the built board match.
 
 ## 9. Stage 3 — Sessions run by the board
 
