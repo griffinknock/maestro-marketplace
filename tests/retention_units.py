@@ -526,6 +526,79 @@ c_host = replay.Conductor(PLUGIN, replay.workspace(), "c1000007-0000-0000-0000-0
 c_host.fire(hook_event_name="SessionStart", source="startup")
 check("A1: a replayed SessionStart records this machine's host", c_host.state().get("host") == ME, c_host.state().get("host"))
 
+# A3: `current` is written and read without following a link or hanging, and
+# names its folder by identity, not by spelling.
+wsCL = replay.workspace(); (wsCL / ".claude/maestro").mkdir()
+cur_target = tmp / "current-target.txt"; cur_target.write_text("user file")
+(wsCL / ".claude/maestro/current").symlink_to(cur_target)
+c_cl = replay.Conductor(PLUGIN, wsCL, "c2000001-0000-0000-0000-000000000000")
+c_cl.fire(hook_event_name="SessionStart", source="startup")
+check("A3: a `current` that is a symlink: the file it points at is unchanged after a hook run",
+      cur_target.read_text() == "user file" and (wsCL / ".claude/maestro/current").is_symlink(),
+      cur_target.read_text())
+check("A3: and the hook still writes its ledger", (c_cl.dir / "state.json").is_file())
+wsCF = replay.workspace(); (wsCF / ".claude/maestro").mkdir(); os.mkfifo(wsCF / ".claude/maestro/current")
+try:
+    rCF = subprocess.run([sys.executable, str(PLUGIN / "ledger.py")], capture_output=True, text=True,
+                         env=replay.ENV, timeout=60,
+                         input=json.dumps({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(wsCF),
+                                           "session_id": "c2000002-0000-0000-0000-000000000000"}))
+    gotCF = (rCF.returncode, rCF.stderr)
+except subprocess.TimeoutExpired:
+    gotCF = "hung"
+check("A3: a `current` that is a FIFO: the hook does not hang on it", gotCF == (0, ""), gotCF)
+
+PLAN_SUB = ("import sys, json; sys.path.insert(0, sys.argv[1]); import retention; from pathlib import Path; "
+            "print(json.dumps([e['dir'].name for e in retention.plan(Path(sys.argv[2]), float(sys.argv[3]), "
+            "is_claude=lambda p: False, home=Path(sys.argv[4]))]))")
+wsQ = new_ws(tmp, "wsFifo"); session(wsQ, "dead00f1", sid="deadf1", updated=old)
+os.mkfifo(wsQ / ".claude/maestro/current")
+try:
+    rQ = subprocess.run([sys.executable, "-c", PLAN_SUB, str(PLUGIN), str(wsQ), repr(now), str(home)],
+                        capture_output=True, text=True, timeout=60,
+                        env={k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"})
+    gotQ = rQ.stdout.strip() or rQ.stderr
+except subprocess.TimeoutExpired:
+    gotQ = "hung"
+check("A3: a `current` that is a FIFO: plan does not hang, and plans nothing for that repo", gotQ == "[]", gotQ)
+wsQL = new_ws(tmp, "wsCurLink"); session(wsQL, "dead00f2", sid="deadf2", updated=old)
+(tmp / "cur-elsewhere.txt").write_text(str(tmp / "no-such-session"))
+(wsQL / ".claude/maestro/current").symlink_to(tmp / "cur-elsewhere.txt")
+check("A3: a `current` that is a symlink is doubt: nothing planned", actions(wsQL) == [], actions(wsQL))
+
+import unicodedata
+NFC, NFD = unicodedata.normalize("NFC", "café-a3"), unicodedata.normalize("NFD", "café-a3")
+wsU = new_ws(tmp, NFC); dU = session(wsU, "dead00e1", sid="deade1", updated=old)
+if (tmp / NFD).is_dir():
+    for label, written, planned_as in (("NFD, the repo addressed in NFC", NFD, NFC),
+                                       ("NFC, the repo addressed in NFD", NFC, NFD)):
+        (wsU / ".claude/maestro/current").write_text(str(tmp / written / ".claude/maestro/dead00e1"))
+        got = [e["dir"].name for e in retention.plan(tmp / planned_as, now, is_claude=alive, home=home)]
+        check(f"A3: `current` written in {label}: its folder is still the current one, not planned", got == [], got)
+else:
+    print("  (A3 Unicode-form checks skipped: this filesystem tells NFC and NFD names apart)")
+check("A3: a `current` naming no folder that exists protects nothing, as before",
+      (wsU / ".claude/maestro/current").write_text(str(tmp / "gone-folder")) is not None
+      and actions(wsU) == ["delete"], actions(wsU))
+
+# A4: a repo swapped for a link between plan and apply is not followed
+wsR = new_ws(tmp, "wsSwapRepo"); session(wsR, "dead00b4", sid="deadb4", updated=old)
+eR = retention.plan(wsR, now, is_claude=alive, home=home)
+stR = os.stat(wsR)
+check("A4: each plan entry records the repo's identity",
+      len(eR) == 1 and eR[0].get("repo_id") == (stR.st_dev, stR.st_ino), eR)
+otherR = tmp / "otherRepo"; ufR = otherR / ".claude/maestro/dead00b4"; ufR.mkdir(parents=True)
+for n in ("state.json", "meta.json", "events.jsonl"):
+    (ufR / n).write_text("user")
+wsR.rename(tmp / "wsSwapRepo.moved"); wsR.symlink_to(otherR)
+gotR = retention.apply(eR)
+check("A4: a repo swapped for a link after planning: the files it now points at stay",
+      all((ufR / n).is_file() and (ufR / n).read_text() == "user" for n in ("state.json", "meta.json", "events.jsonl"))
+      and gotR == {"sessions": 0, "trimmed": 0, "bytes": 0}, (gotR, sorted(p.name for p in ufR.parent.rglob("*"))))
+check("A4: an entry with no repo identity is skipped",
+      retention.apply([{**eR[0], "repo_id": None}]) == {"sessions": 0, "trimmed": 0, "bytes": 0}
+      and (ufR / "state.json").exists())
+
 # CLI
 parent = tmp / "parent"; parent.mkdir()
 ws2 = new_ws(parent, "repo2")
@@ -632,6 +705,13 @@ real_m = tmp / "realmaestro"; shutil.move(str(wm / ".claude/maestro"), real_m)
 check("a .claude/maestro that is a symlink: no prune, nothing created",
       ledger.maybe_prune(start, wm / ".claude/maestro/abcd00ee", popen=fake) is False
       and not (real_m / ".pruned-at").exists() and not calls)
+wh, dh, sh = stamp_repo("wsHardLink")
+precious_h = tmp / "precious-hard.txt"; precious_h.write_text("precious user data")
+os.utime(precious_h, (time.time() - 2 * 86400,) * 2)
+os.link(precious_h, sh)
+check("A3: a stamp that is a hard link to another file: no prune",
+      ledger.maybe_prune(start, dh, popen=fake) is False and not calls, calls)
+check("A3: and that file is untouched", precious_h.read_text() == "precious user data")
 
 RACE = """
 import sys, time, os
@@ -663,6 +743,20 @@ dpar = session(par, "dead0010", sid="dead0010-0000-0000-0000-000000000000", upda
 dkid = session(kid, "dead0011", sid="dead0011-0000-0000-0000-000000000000", updated=old)
 run_cli("--apply", "--repo", str(par))
 check("--repo sweeps only that repo, not the repos under it", not dpar.exists() and (dkid / "state.json").exists())
+
+# A2: a flag is never taken as --repo's value, and an unknown flag is a usage error
+for i, (label, argv) in enumerate((
+        ("--repo followed by a flag", ("--repo", "--apply", "{par}")),
+        ("--repo with a value starting with -", ("--apply", "--repo", "-x", "{par}")),
+        ("--repo with no value", ("--apply", "{par}", "--repo")),
+        ("an unknown flag", ("--apply", "--bogus", "{par}")),
+        ("an unknown --flag=value", ("--apply", "--repo={ws}")))):
+    parA2 = tmp / f"parentA2-{i}"; parA2.mkdir(); wsA2 = new_ws(parA2, "repoA2")
+    dA2 = session(wsA2, "dead00a2", sid="dead00a2-0000-0000-0000-000000000000", updated=old)
+    r = run_cli(*(a.format(par=parA2, ws=wsA2) for a in argv))
+    check(f"A2: {label} is a usage error: exit 2, one line on stderr, nothing planned, nothing deleted",
+          r.returncode == 2 and r.stdout == "" and r.stderr.count("\n") == 1 and r.stderr.strip()
+          and (dA2 / "state.json").exists(), (r.returncode, r.stdout, r.stderr))
 
 print()
 if FAILURES:

@@ -1024,9 +1024,19 @@ def home(payload):
     base = d.parent.parent.parent
     d.mkdir(parents=True, exist_ok=True)
     # Pointer so `/board` and the tree renderer find the newest session fast.
+    # Never through a link, never into a file that is not a plain one (a hard
+    # link shares its bytes with another file), and never waiting on a FIFO.
     try:
-        (Path(base) / ".claude" / "maestro" / "current").write_text(str(d))
-    except OSError:
+        fd = os.open(Path(base) / ".claude" / "maestro" / "current",
+                     os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o644)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                os.ftruncate(fd, 0)
+                os.write(fd, os.fsencode(str(d)))
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
         pass
     # A spawn from the board leaves a name and colour waiting. Claim it once,
     # so the rail item is already labelled before the first tool call lands.
@@ -1665,7 +1675,8 @@ def maybe_prune(payload, d, now=None, popen=subprocess.Popen):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            # A hard link shares its bytes with another file: never truncate it.
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 return False
             if st.st_size > 0 and now - st.st_mtime < 86400:
                 return False

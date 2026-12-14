@@ -290,22 +290,53 @@ def _read_state(d):
     return None
 
 
+CURRENT_MAX = 65536                 # far longer than any path; more is not a pointer
+
+
 def _current(maestro):
-    """(ok, folder): the resolved folder `current` names. A missing file is
-    (True, None). One that is unreadable, empty or not an absolute path is
-    doubt: (False, None)."""
+    """(ok, identity): the (st_dev, st_ino) of the folder `current` names, so
+    the same folder matches however its path is spelled (a link on the way, or
+    another Unicode form of a name). A missing `current` is (True, None), and so
+    is one naming nothing that exists (it protects nothing). One that is not a
+    regular file (a link, a FIFO, a folder), is unreadable, empty, not an
+    absolute path, or names something that cannot be looked at is doubt:
+    (False, None). It is opened without following a link and without waiting,
+    so a FIFO cannot hang the sweep."""
+    fd = None
     try:
-        txt = (Path(maestro) / "current").read_text().strip()
+        fd = os.open(Path(maestro) / "current",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False, None
+        chunks, total = [], 0
+        while total <= CURRENT_MAX:
+            b = os.read(fd, CURRENT_MAX + 1 - total)
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
     except FileNotFoundError:
         return True, None
     except (OSError, ValueError):
         return False, None
-    if not txt or not os.path.isabs(txt):
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if total > CURRENT_MAX:
         return False, None
     try:
-        return True, Path(txt).resolve()
-    except (OSError, ValueError, RuntimeError):
+        txt = b"".join(chunks).decode("utf-8").strip()
+    except UnicodeDecodeError:
         return False, None
+    if not txt or "\0" in txt or not os.path.isabs(txt):
+        return False, None
+    try:
+        st = os.stat(txt)
+    except (FileNotFoundError, NotADirectoryError):
+        return True, None
+    except (OSError, ValueError):
+        return False, None
+    return True, (st.st_dev, st.st_ino)
 
 
 def _size(f):
@@ -337,13 +368,20 @@ def _other_host(state, me):
 
 def plan(repo, now, is_claude=None, home=None):
     """One entry per session folder under <repo>/.claude/maestro that will
-    change: {"dir", "action": "delete" | "trim", "files", "bytes"}. Deletes
-    nothing. `is_claude(pid)` may answer True, False or None (unknown)."""
+    change: {"dir", "action": "delete" | "trim", "files", "bytes", "repo_id"},
+    where repo_id is the repo folder's (st_dev, st_ino), so apply() can tell
+    the repo was swapped. Deletes nothing. `is_claude(pid)` may answer True,
+    False or None (unknown)."""
     is_claude = is_claude or pid_is_claude
     claude_dir = Path(repo) / ".claude"
     maestro = claude_dir / "maestro"
     if not _is_dir(claude_dir) or not _is_dir(maestro):
         return []
+    try:
+        rst = os.stat(repo)
+    except (OSError, ValueError):
+        return []
+    repo_id = (rst.st_dev, rst.st_ino)
     ok, cur = _current(maestro)
     if not ok:
         return []
@@ -368,8 +406,10 @@ def plan(repo, now, is_claude=None, home=None):
         if "updated" not in state and last_update(state, d) < MIN_PLAUSIBLE_TIME:
             continue                # an impossibly early mtime: doubt
         try:
-            if cur is not None and d.resolve() == cur:
-                continue
+            if cur is not None:
+                dst = os.lstat(d)
+                if (dst.st_dev, dst.st_ino) == cur:
+                    continue        # the folder `current` names, however it is spelled
             if _live(state, now, d, is_claude, name) is not False:
                 continue            # live, or unknown: keep
             ts = transcript_state(state, home)
@@ -387,7 +427,7 @@ def plan(repo, now, is_claude=None, home=None):
         files = [d / n for n in names_ if _is_file(d / n)]
         if files:
             out.append({"dir": d, "action": action, "files": files,
-                        "bytes": sum(_size(f) for f in files)})
+                        "bytes": sum(_size(f) for f in files), "repo_id": repo_id})
     return out
 
 
@@ -398,10 +438,13 @@ def apply(entries):
     """Remove what plan() listed, without ever resolving a path: the chain
     repo / .claude / maestro / <session> is opened with directory descriptors,
     each step refusing a symlink, so a folder swapped for a link after planning
-    is not followed. Each file must be named one of MAESTRO_FILES, directly in
-    its entry's folder, and a regular file by lstat; a failure skips that file
-    (an entry whose chain cannot be opened is skipped whole). A "delete"
-    entry's folder goes only if now empty. Returns what was actually removed."""
+    is not followed. The repo itself may be reached through a link, so the
+    folder opened must be the one plan() saw (its repo_id); a repo swapped
+    since, or an entry without one, is skipped whole. Each file must be named
+    one of MAESTRO_FILES, directly in its entry's folder, and a regular file by
+    lstat; a failure skips that file (an entry whose chain cannot be opened is
+    skipped whole). A "delete" entry's folder goes only if now empty. Returns
+    what was actually removed."""
     sessions = trimmed = nbytes = 0
     for e in entries:
         d = Path(e["dir"])
@@ -413,6 +456,9 @@ def apply(entries):
         try:
             try:
                 fds.append(os.open(repo, _DIR_FLAGS))
+                rst = os.fstat(fds[0])
+                if e.get("repo_id") != (rst.st_dev, rst.st_ino):
+                    continue        # not the repo that was planned
                 for part in (".claude", "maestro", d.name):
                     fds.append(os.open(part, _DIR_FLAGS | os.O_NOFOLLOW, dir_fd=fds[-1]))
             except OSError:
@@ -485,16 +531,37 @@ def _mb(n):
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def main(argv):
-    do_apply = "--apply" in argv
-    asked, it = [], iter(argv)         # (path, exact)
-    for a in it:
+USAGE = "usage: retention.py [--apply] [--repo PATH]... [ROOT...]"
+
+
+def _parse(argv):
+    """(apply, [(path, exact)]) or a one-line usage error (str). Every argument
+    is read before anything runs, so a bad one plans and deletes nothing. A
+    value for --repo that looks like a flag is never taken as a path."""
+    do_apply, asked, i = False, [], 0
+    while i < len(argv):
+        a = argv[i]
         if a == "--apply":
-            continue
-        if a == "--repo":              # exactly this repo, never its children
-            asked.append((next(it, None), True))
+            do_apply = True
+        elif a == "--repo":            # exactly this repo, never its children
+            if i + 1 >= len(argv) or not argv[i + 1] or argv[i + 1].startswith("-"):
+                return "--repo needs a path"
+            asked.append((argv[i + 1], True))
+            i += 1
+        elif a.startswith("-"):
+            return f"unknown option {a!r}"
         else:
             asked.append((a, False))
+        i += 1
+    return do_apply, asked
+
+
+def main(argv):
+    parsed = _parse(argv)
+    if isinstance(parsed, str):
+        print(f"retention.py: {parsed}; {USAGE}", file=sys.stderr)
+        return 2
+    do_apply, asked = parsed
     if not do_apply:
         print("DRY RUN — nothing deleted")
     now = time.time()
