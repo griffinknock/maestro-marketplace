@@ -442,6 +442,9 @@ check("the page never asks for state without an id", "fetch('/api/state')" not i
 check("the page never asks about a question without an id",
       "fetch('/api/question')" not in html and "'/api/dismiss'+(CURRENT?" not in html
       and "fetch('/api/dismiss')" not in html)
+check("a resumed session cannot be resumed twice", "const RESUMED = new Map()" in html
+      and "RESUMED.set(" in html and "RESUMED.get(id)" in html and "if(busy(h.id))" in html and "Resuming" in html)
+check("a late question answer is dropped", "CURRENT!==qid" in html)
 check("a toast never gets escaped text", "toast(esc(" not in html)
 check("an empty history says so", "No sessions to resume." in html and "Couldn't load history." in html)
 check("history rows are buttons with a name", "'aria-label','Resume '+h.name" in html and "m=document.createElement('button')" in html

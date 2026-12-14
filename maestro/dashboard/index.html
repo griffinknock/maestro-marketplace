@@ -591,9 +591,11 @@ music(); setInterval(()=>music(),6000);
 let notified=null;
 async function pollQuestion(){
   QUESTION=null;
-  if(CURRENT){
-    try{const q=await (await fetch('/api/question?id='+encodeURIComponent(CURRENT))).json(); QUESTION=q&&q.question?q:null;}
+  const qid=CURRENT;
+  if(qid){
+    try{const q=await (await fetch('/api/question?id='+encodeURIComponent(qid))).json(); QUESTION=q&&q.question?q:null;}
     catch(e){QUESTION=null;}
+    if(CURRENT!==qid) return;   // a late answer for a session no longer shown
   }
   const box=$('#ask');
   if(!QUESTION){box.classList.remove('up');notified=null;
@@ -745,7 +747,7 @@ function render(s,force){
   const spent=Object.values(nodes).reduce((a,n)=>a+(n.tokens||0),0);
   const rootN=(s.nodes||{}).root;
   if(s.liveSession===false) $('#sub').textContent =
-    `${curName()||(s.root||'').split('/').pop()} · ended ${hAge((rootN&&rootN.ended)||s.updated)}`;
+    `${curName()||(s.root||'').split('/').pop()} · ended`+(hAge((rootN&&rootN.ended)||s.updated)?' '+hAge((rootN&&rootN.ended)||s.updated):'');
   else $('#sub').textContent =
     `${(s.root||'').split('/').pop()} · ${all.length} agents: ${live.length} running, `+
     `${done} done, ${failed} failed · depth ${deep}/5`+
@@ -943,7 +945,7 @@ function showCurrent(){
 function curName(){ const o=ORCS.find(x=>x.id===CURRENT); return o?o.name:(CURRENT===PICKED?PICKNAME:''); }
 // Whole units, for History: minutes under an hour, hours under 48, else days.
 function hAge(t){ if(!t) return ''; const m=Math.max(0,Math.round((Date.now()/1000-t)/60));
-  return m<60?`${m} min ago`:m<2880?`${Math.round(m/60)} h ago`:`${Math.round(m/1440)} days ago`; }
+  return m<1?'just now':m<60?`${m} min ago`:m<2880?`${Math.round(m/60)} h ago`:`${Math.round(m/1440)} days ago`; }
 function select(id,fromHistory,name){
   showHist(false);
   PICKED=fromHistory?id:null; PICKNAME=fromHistory?(name||''):'';
@@ -955,32 +957,44 @@ function select(id,fromHistory,name){
 function showHist(on){
   $('main').classList.toggle('hist',on);
   $('#histView').style.display=on?'block':'none';
+  HISTSIG=null;
   if(on) loadHist();
 }
+const RESUMED = new Map();   // row id -> when its Resume succeeded; the data, not the button, remembers
+let HISTSIG=null;             // what the open list was last drawn from
 async function loadHist(){
-  const v=$('#histView'); let rows;
+  const v=$('#histView'); let rows, sig;
   try{
     const x=await fetch('/api/history'); if(!x.ok) throw 0;
     rows=(await x.json()).history||[];
-  }catch(e){ v.innerHTML=`<div class="railEmpty">Couldn't load history.</div>`; return; }
+  }catch(e){ rows=null; }
+  const busy=id=>Date.now()-(RESUMED.get(id)||0)<20000;
+  sig=rows===null?'failed':JSON.stringify([rows.map(h=>[h.id,h.name,h.repoName,h.endedAt,h.line]),
+    rows.filter(h=>busy(h.id)).map(h=>h.id)]);
+  if(sig===HISTSIG) return;
+  HISTSIG=sig;
+  if(rows===null){ v.innerHTML=`<div class="railEmpty">Couldn't load history.</div>`; return; }
   v.innerHTML='';
   if(!rows.length) v.innerHTML='<div class="railEmpty">No sessions to resume.</div>';
   rows.forEach(h=>{
     const r=document.createElement('div'); r.className='hrow';
     const m=document.createElement('button'); m.className='hi';
     m.innerHTML=`<div class="hn">${esc(h.name)}</div>`+
-      `<div class="hs">${h.repoName!==h.name?esc(h.repoName)+' · ':''}ended ${hAge(h.endedAt)}</div>`+
+      `<div class="hs">${h.repoName!==h.name?esc(h.repoName)+' · ':''}ended${hAge(h.endedAt)?' '+hAge(h.endedAt):''}</div>`+
       (h.line?`<div class="hl">${esc(h.line)}</div>`:'');
     m.onclick=()=>select(h.id,true,h.name);
-    const b=document.createElement('button'); b.textContent='Resume';
+    const b=document.createElement('button');
     b.setAttribute('aria-label','Resume '+h.name);
+    if(busy(h.id)){ b.disabled=true; b.textContent='Resuming\u2026'; }
+    else b.textContent='Resume';
     b.onclick=async e=>{
       e.stopPropagation(); b.disabled=true;
       try{
         const x=await fetch('/api/resume',{method:'POST',
           headers:{'Content-Type':'application/json'},body:JSON.stringify({id:h.id})});
         const d=await x.json().catch(()=>({}));
-        if(x.ok&&d.ok){ toast('Resuming in a new terminal tab'); loadHist(); }
+        if(x.ok&&d.ok){ RESUMED.set(h.id,Date.now()); toast('Resuming in a new terminal tab'); HISTSIG=null; loadHist();
+          setTimeout(()=>{ if($('main').classList.contains('hist')) loadHist(); },20500); }
         else{ toast(d.error||'resume failed',4000); b.disabled=false; }
       }catch(err){ toast('resume failed',4000); b.disabled=false; }
     };
