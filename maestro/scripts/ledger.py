@@ -1630,6 +1630,38 @@ def caffeinate(d, state, ev):
             pass
 
 
+def maybe_prune(payload, d, now=None, popen=subprocess.Popen):
+    """Start the retention sweep for this session's repo, at most once a day.
+
+    Only a fresh `startup` of a top-level session. The sweep is a separate,
+    detached process (retention.py is never imported here), so the hook neither
+    waits for it nor can be broken by it. True only when it was started.
+    """
+    try:
+        if os.environ.get("MAESTRO_RETENTION") == "0":
+            return False
+        if (payload.get("hook_event_name") != "SessionStart"
+                or payload.get("source") != "startup" or payload.get("agent_id")):
+            return False
+        repo = d.parent.parent.parent
+        stamp = repo / ".claude" / "maestro" / ".pruned-at"
+        now = time.time() if now is None else now
+        try:
+            if now - stamp.stat().st_mtime < 86400:
+                return False
+        except FileNotFoundError:
+            pass
+        # Stamp first, so a second start in the same second sees it.
+        stamp.write_text(str(int(now)))
+        popen([sys.executable, str(Path(__file__).resolve().parent / "retention.py"),
+               "--apply", str(repo)],
+              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except Exception:
+        return False
+
+
 def main():
     # The re-orchestrator's second-opinion call is itself a Claude Code session.
     # Without this guard it would write its own ledger and steal the `current`
@@ -1707,6 +1739,10 @@ def main():
             caffeinate(d, state, payload.get("hook_event_name") or "")
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
+    try:
+        maybe_prune(payload, d)
+    except Exception:                     # the prune never fails the hook
+        pass
     if payload.get("hook_event_name") == "UserPromptSubmit":
         # Silent and exit 0, always: this event's stdout is added to the
         # user's prompt, and exit 2 would block the prompt.

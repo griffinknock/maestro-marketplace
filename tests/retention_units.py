@@ -15,9 +15,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import replay
 from replay import PLUGIN
 
 sys.path.insert(0, str(PLUGIN))
@@ -347,6 +349,65 @@ check("--apply reports what was removed", "repo2: removed 1 session(s), trimmed 
 check("a missing root is skipped", run_cli(str(tmp / "nope")).returncode == 0)
 check("repos_under finds the repo", retention.repos_under(parent) == [ws2])
 import board; check("board keeps the name", board.session_live is retention.session_live)
+
+# the prune starts by itself: once a day, at a session start, detached
+import ledger
+calls = []
+fake = lambda argv, **kw: calls.append((argv, kw)) or types.SimpleNamespace(pid=1)
+_n = [0]
+
+
+def fresh_dir():
+    _n[0] += 1
+    w = new_ws(tmp, f"fresh{_n[0]}")
+    dd = w / ".claude/maestro/abcd00ff"; dd.mkdir()
+    return dd
+
+
+wsP = new_ws(tmp, "wsP")
+dP = wsP / ".claude/maestro/abcd0000"; dP.mkdir()
+SID = "abcd0001-0000-0000-0000-000000000000"
+start = {"hook_event_name": "SessionStart", "source": "startup", "session_id": SID}
+os.environ.pop("MAESTRO_RETENTION", None)
+check("a startup starts the prune", ledger.maybe_prune(start, dP, popen=fake) is True and len(calls) == 1)
+argv, kw = calls[0]
+check("it runs retention --apply on the repo", argv[1].endswith("retention.py") and argv[2:] == ["--apply", str(wsP)])
+check("detached and silent", kw.get("start_new_session") is True and kw.get("stdout") == subprocess.DEVNULL and kw.get("stdin") == subprocess.DEVNULL)
+check("the stamp is written", (wsP / ".claude/maestro/.pruned-at").is_file())
+check("a second start the same day does nothing", ledger.maybe_prune(start, dP, popen=fake) is False and len(calls) == 1)
+os.utime(wsP / ".claude/maestro/.pruned-at", (time.time() - 90000,) * 2)
+check("a day later it runs again", ledger.maybe_prune(start, dP, popen=fake) is True)
+for src in ("resume", "clear", "compact"):
+    check(f"not on {src}", ledger.maybe_prune({**start, "source": src}, fresh_dir(), popen=fake) is False)
+check("not inside a subagent", ledger.maybe_prune({**start, "agent_id": "a1"}, fresh_dir(), popen=fake) is False)
+check("not on other events", ledger.maybe_prune({**start, "hook_event_name": "Stop"}, fresh_dir(), popen=fake) is False)
+os.environ["MAESTRO_RETENTION"] = "0"
+check("switched off by MAESTRO_RETENTION=0", ledger.maybe_prune(start, fresh_dir(), popen=fake) is False)
+os.environ.pop("MAESTRO_RETENTION")
+boom = lambda *a, **k: (_ for _ in ()).throw(OSError("no"))
+check("a failure to start is swallowed", ledger.maybe_prune(start, fresh_dir(), popen=boom) is False)
+check("replays never prune", replay.ENV.get("MAESTRO_RETENTION") == "0")
+# end to end, through the real hook, switched on for this one run
+wsE = new_ws(tmp, "wsE")
+deadE = session(wsE, "dead0004", sid="dead0004-0000-0000-0000-000000000000", updated=old)
+deadE_state = deadE / "state.json"
+env = {**replay.ENV, "MAESTRO_RETENTION": "1", "HOME": str(home)}
+t0 = time.time()
+r = subprocess.run([sys.executable, str(PLUGIN / "ledger.py")], input=json.dumps({**start, "cwd": str(wsE)}),
+                   capture_output=True, text=True, env=env)
+check("the hook returns at once and prints nothing", r.returncode == 0 and r.stderr == "" and "retention" not in r.stdout and r.stdout.count("\n") <= 1 and time.time() - t0 < 3, r.stdout + r.stderr)
+
+
+def wait_until(fn, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if fn():
+            return True
+        time.sleep(0.1)
+    return fn()
+
+
+check("and the dead session there is gone soon after", wait_until(lambda: not deadE_state.exists(), 10))
 
 print()
 if FAILURES:
