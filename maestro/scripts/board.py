@@ -199,6 +199,67 @@ def meta_of(d):
         return {}
 
 
+def liveness(state, now, is_claude):
+    """True live, False certainly ended, None cannot tell. `is_claude(pid)`
+    answers from one process snapshot (True, False, or None for unknown);
+    `is_claude` itself None means no snapshot could be taken. A session with no
+    id is never live, and one whose root has ended has ended, whatever its pid
+    (after /clear the same process runs a new session). A recorded pid that is
+    not a usable pid, or that the snapshot cannot answer for, is doubt. With no
+    pid recorded, a ledger is live for a day after its last event."""
+    sid = state.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return False
+    root = (state.get("nodes") or {}).get("root")
+    if isinstance(root, dict) and root.get("status") == "done":
+        return False
+    pid = state.get("pid")
+    if pid is None:
+        return session_live(state, now, lambda p: False)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or is_claude is None:
+        return None
+    r = is_claude(pid)
+    return None if r is None else bool(r)
+
+
+def _snapshot_judge(snap):
+    """An is_claude for liveness() from one claude_pids() snapshot; None when
+    the snapshot could not be taken."""
+    return None if snap is None else (lambda p: p in snap)
+
+
+def _same_folder(a, b):
+    try:
+        sa, sb = os.lstat(a), os.lstat(b)
+    except (OSError, ValueError):
+        return False
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def running_elsewhere(sid, d, roots, now, is_claude):
+    """Is session `sid` live in a session folder of a watched repo other than
+    `d`? True when one is live, None when one records it and cannot be judged,
+    else False. Resuming a session that is running in another folder (it was
+    resumed from another directory) would open a second copy of it."""
+    result = False
+    for r in roots:
+        for other in sessions_in(Path(r)):
+            if not SESSION_DIR.fullmatch(other.name) or other.is_symlink() or _same_folder(other, d):
+                continue
+            try:
+                s = json.loads((other / "state.json").read_text())
+                if not isinstance(s, dict) or s.get("session_id") != sid:
+                    continue
+                v = liveness(s, now, is_claude)
+            except (OSError, ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                continue            # unreadable: it names no session, so it runs none
+            if v is True:
+                return True
+            if v is None:
+                result = None
+    return result
+
+
 def served_state(state, now, is_claude=proc.is_claude):
     """A copy of `state` for the dashboard: marked with liveSession, and never
     asking for the user when the session is not live. Nothing is written back."""
@@ -352,11 +413,15 @@ def summarise(repo, d, is_claude=proc.is_claude):
 
 def _scan(extra=None, now=None, home=None, want_history=True):
     """Walk every session folder once with one process snapshot: (the live
-    rows, the history rows). History needs a transcript lookup per ended
-    session, so it is built only when asked for."""
+    rows, the history rows). History holds only sessions that have certainly
+    ended: none at all without a snapshot, none whose liveness cannot be told,
+    and none whose session id is live (or cannot be judged) in another folder.
+    It needs a transcript lookup per ended session, so it is built only when
+    asked for."""
     now = time.time() if now is None else now
     snap = proc.claude_pids()
-    live, ended = [], []
+    judge = _snapshot_judge(snap)
+    live, ended, busy = [], [], set()
     for repo in repos(extra):
         for d in sessions_in(repo):
             if not SESSION_DIR.fullmatch(d.name) or d.is_symlink():
@@ -366,9 +431,19 @@ def _scan(extra=None, now=None, home=None, want_history=True):
                 if not isinstance(s, dict):
                     continue
                 sid = s.get("session_id")
-                if session_live(s, now, lambda p: p in snap):
+            except (OSError, ValueError, RecursionError):
+                continue
+            try:
+                v = liveness(s, now, judge)
+            except (ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                v = None
+            if v is not False and isinstance(sid, str) and sid:
+                busy.add(sid)       # running, or cannot tell: never offered for resume
+            try:
+                if v is True:
                     live.append(_row(repo, d, s, True, now))
-                elif want_history and isinstance(sid, str) and sid and resumable(s, home):
+                elif (v is False and want_history and judge is not None
+                      and isinstance(sid, str) and sid and resumable(s, home)):
                     row = _row(repo, d, s, False, now)
                     root = (s.get("nodes") or {}).get("root")
                     e = _finite(root.get("ended") if isinstance(root, dict) else None)
@@ -380,6 +455,7 @@ def _scan(extra=None, now=None, home=None, want_history=True):
                         "endedAt": e, "line": row["line"]})
             except (OSError, ValueError, AttributeError, TypeError, ArithmeticError, RecursionError):
                 continue            # a hand-edited ledger must not empty the rail
+    ended = [e for e in ended if e["session"] not in busy]
     live.sort(key=lambda r: (not r["needsInput"], -(r["updated"] or 0)))
     ended.sort(key=lambda r: -r["endedAt"])
     return live, ended
@@ -702,10 +778,16 @@ def dismiss(d):
         os.close(fd)
 
 
+CANNOT_TELL = "cannot tell whether that session is still running"
+
+
 def resume_target(body_id, roots, now, is_claude, home=None):
     """May this session folder be resumed, and where? A pure check: (HTTP status,
     payload). Only a folder session_folder() accepts, whose session id is plain
-    hex, that is not live and whose transcript is still there."""
+    hex, that has certainly ended, is not running in another folder, and whose
+    transcript is still there. `is_claude` answers True, False or None per pid
+    from one process snapshot; None in its place means no snapshot could be
+    taken, and then nothing can be shown to have ended: 409."""
     found, refused = session_folder(body_id, roots)
     if refused:
         return refused
@@ -714,11 +796,20 @@ def resume_target(body_id, roots, now, is_claude, home=None):
         sid = state.get("session_id")
         if d.name == "nosessio" or not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
             return _refuse(400, "that session has no usable session id")
+        if is_claude is None:
+            return _refuse(409, CANNOT_TELL)
         try:
-            live = session_live(state, now, is_claude)
-        except (ValueError, TypeError, ArithmeticError, RecursionError, OSError):
-            live = True                                # in doubt: do not open a second copy
+            live = liveness(state, now, is_claude)
+        except (ValueError, TypeError, AttributeError, ArithmeticError, RecursionError, OSError):
+            live = None                                # in doubt: do not open a second copy
+        if live is None:
+            return _refuse(409, CANNOT_TELL)
         if live:
+            return _refuse(409, "that session is still running")
+        elsewhere = running_elsewhere(sid, d, roots, now, is_claude)
+        if elsewhere is None:
+            return _refuse(409, CANNOT_TELL)
+        if elsewhere:
             return _refuse(409, "that session is still running")
         try:
             can = resumable(state, home)
@@ -993,10 +1084,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200 if res.get("ok") else 500, json.dumps(res))
 
         if u.path == "/api/resume":
-            snap = proc.claude_pids()
             roots = [*repos(self.root), self.root]
             code, t = resume_target(body.get("id") if isinstance(body, dict) else None,
-                                    roots, time.time(), lambda p: p in snap)
+                                    roots, time.time(), _snapshot_judge(proc.claude_pids()))
             if code != 200:
                 return self._send(code, json.dumps(t, default=str))
             res = spawn(t["cwd"], None, title=t["name"][:60], slug=f"resume-{t['session'][:8]}",

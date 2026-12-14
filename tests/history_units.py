@@ -152,6 +152,7 @@ t.write_text("{}\n")
     "nodes": {"root": {"id": "root", "status": "idle"}}}))
 os.symlink(real, base / LINKED[:8])
 
+REAL_CLAUDE_PIDS = board.proc.claude_pids
 board.proc.claude_pids = lambda: {111}
 os.environ["MAESTRO_ROOTS"] = str(root / "none")
 
@@ -505,6 +506,104 @@ try:
 finally:
     srv.shutdown()
     board.music_do, board.now_playing = real_music_do, real_now_playing
+
+# ── B2: History lists only sessions that have certainly ended ──
+import types
+real_run = board.proc.subprocess.run
+
+
+def fake_run(out="", code=0, exc=None):
+    def run(*a, **k):
+        if exc:
+            raise exc
+        return types.SimpleNamespace(returncode=code, stdout=out, stderr="")
+    return run
+
+
+for what, fr, want in (("ps cannot run", fake_run(exc=OSError("no ps")), None),
+                       ("ps fails", fake_run(code=1), None),
+                       ("ps answers no process at all", fake_run(out="\n"), None),
+                       ("ps answers", fake_run(out="  1 /sbin/launchd\n 111 claude\n 222 /usr/bin/python3\n"), {111})):
+    board.proc.subprocess.run = fr
+    try:
+        got = REAL_CLAUDE_PIDS()
+    except Exception as e:
+        got = f"raised {type(e).__name__}"
+    finally:
+        board.proc.subprocess.run = real_run
+    check(f"B2: claude_pids() when {what}: {want!r}", got == want, got)
+
+CANNOT = {"ok": False, "error": "cannot tell whether that session is still running"}
+RUNNING = {"ok": False, "error": "that session is still running"}
+board.proc.claude_pids = lambda: None
+try:
+    h_none = board.history(root, home=home)
+    rail_none = board.all_orchestrations(root)
+finally:
+    board.proc.claude_pids = lambda: {111}
+check("B2: with no process snapshot, History is empty", h_none == [], [x["session"] for x in h_none])
+check("B2: and no session with a recorded pid is on the rail as live by guesswork",
+      all(r["session"] not in (LIVE_A, LIVE_B, HUGE_UPD, NAN_UPD) for r in rail_none), rail_none)
+check("B2: with no process snapshot, resume_target answers 409",
+      board.resume_target(str(ended_dir), roots, now, None, home) == (409, CANNOT),
+      board.resume_target(str(ended_dir), roots, now, None, home))
+odd_pid_dirs = []
+for i, bad_pid in enumerate(("abc", True, 0, 1.5, [111])):
+    odd_pid_dirs.append(session(f"abcd0b2{i}-0000-0000-0000-000000000000", {}, pid=bad_pid))
+h_odd = {x["session"] for x in board.history(root, home=home)}
+check("B2: a recorded pid the snapshot cannot classify is not in History",
+      not any(json.loads((d / "state.json").read_text())["session_id"] in h_odd for d in odd_pid_dirs), h_odd)
+check("B2: and resuming it answers 409",
+      all(rt(d, lambda p: p in {111}) == (409, CANNOT) for d in odd_pid_dirs),
+      [rt(d, lambda p: p in {111}) for d in odd_pid_dirs])
+TWIN = "abcd7777-0000-0000-0000-000000000000"
+TWIN2 = "abcd7778-0000-0000-0000-000000000000"
+twin_repo = root / "twin"
+(twin_repo / ".git").mkdir(parents=True)
+for sid, pid in ((TWIN, 111), (TWIN2, "not-a-pid")):
+    td = twin_repo / ".claude" / "maestro" / sid[:8]
+    td.mkdir(parents=True)
+    (td / "state.json").write_text(json.dumps({
+        "session_id": sid, "cwd": str(twin_repo), "updated": now, "pid": pid,
+        "nodes": {"root": {"id": "root", "status": "idle"}}}))
+twin_ended = session(TWIN, {}, pid=222, root_status="done", ended=now - 50)
+twin2_ended = session(TWIN2, {}, pid=222, root_status="done", ended=now - 60)
+h_twin = {x["session"] for x in board.history(root, home=home)}
+check("B2: a session id live in another ledger folder is not in History", TWIN not in h_twin, h_twin)
+check("B2: nor one whose other folder's liveness cannot be told", TWIN2 not in h_twin, h_twin)
+check("B2: History still lists a certainly ended one", ENDED in h_twin, h_twin)
+twin_roots = [repo, r3, twin_repo]
+check("B2: resuming a session id live in another folder answers 409",
+      rt(twin_ended, lambda p: p in {111}, twin_roots) == (409, RUNNING), rt(twin_ended, lambda p: p in {111}, twin_roots))
+check("B2: and one whose other folder cannot be judged answers 409",
+      rt(twin2_ended, lambda p: p in {111}, twin_roots) == (409, CANNOT), rt(twin2_ended, lambda p: p in {111}, twin_roots))
+CLEARED = "abcd7779-0000-0000-0000-000000000000"     # ended by /clear: same process, new session id
+cleared_dir = session(CLEARED, {}, pid=111, root_status="done", ended=now - 70)
+check("B2: a cleared session (root done, its process running a new session) is in History",
+      CLEARED in {x["session"] for x in board.history(root, home=home)})
+check("B2: and can be resumed", rt(cleared_dir, lambda p: p in {111}, twin_roots)[0] == 200,
+      rt(cleared_dir, lambda p: p in {111}, twin_roots))
+# through the server: no snapshot, or the id live elsewhere, spawns nothing
+spawned = []
+board.spawn = lambda repo_, prompt, **kw: (spawned.append((repo_, prompt, kw)), {"ok": True, "terminal": "test"})[1]
+srv = ThreadingHTTPServer(("127.0.0.1", 0), board.Handler)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+try:
+    board.proc.claude_pids = lambda: None
+    st, body = post("/api/resume", {"id": str(ended_dir)})
+    check("B2: POST /api/resume with no process snapshot is 409 and spawns nothing",
+          (st, body) == (409, CANNOT) and spawned == [], (st, body, spawned))
+    board.proc.claude_pids = lambda: {111}
+    st, body = post("/api/resume", {"id": str(twin_ended)})
+    check("B2: POST /api/resume of a session id live in another folder is 409 and spawns nothing",
+          (st, body) == (409, RUNNING) and spawned == [], (st, body, spawned))
+    st, body = post("/api/resume", {"id": str(ended_dir)})
+    check("B2: a certainly ended session still resumes", st == 200 and len(spawned) == 1, (st, body, spawned))
+finally:
+    srv.shutdown()
+    board.spawn = real_spawn
+    board.proc.claude_pids = lambda: {111}
 
 html = (REPO / "maestro" / "dashboard" / "index.html").read_text()
 check("B1: the page dismisses with a JSON POST",

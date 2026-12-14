@@ -38,21 +38,25 @@ def _is_claude_cmd(cmd):
 
 
 def claude_pids():
-    """Every pid whose command basename is `claude`, from one `ps` snapshot;
-    an empty set on any failure. For checking many sessions at once."""
+    """Every pid whose command basename is `claude`, from one `ps` snapshot.
+    None when the snapshot could not be taken (no `ps`, a failure, or an answer
+    naming no process at all): that is "cannot tell", never "nothing runs".
+    For checking many sessions at once."""
     try:
         r = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True,
                            text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return set()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
     if r.returncode != 0:
-        return set()
-    out = set()
-    for line in r.stdout.splitlines():
+        return None
+    out, seen = set(), 0
+    for line in (r.stdout or "").splitlines():
         parts = line.strip().split(None, 1)
-        if len(parts) == 2 and parts[0].isdigit() and _is_claude_cmd(parts[1]):
-            out.add(int(parts[0]))
-    return out
+        if len(parts) == 2 and parts[0].isascii() and parts[0].isdigit():
+            seen += 1
+            if _is_claude_cmd(parts[1]):
+                out.add(int(parts[0]))
+    return out if seen else None
 
 
 def claude_pid(start=None, parent_of=None):
