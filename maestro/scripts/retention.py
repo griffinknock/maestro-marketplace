@@ -98,49 +98,57 @@ def _live(state, now, d, is_claude):
     return now - last_update(state, d) <= 86400
 
 
-def _candidates(state, home):
-    """(paths where this session's transcript might be, whether looking was
-    inconclusive). The recorded path, the derived one, and every
-    <home>/.claude/projects/*/<session_id>.jsonl (only for a plain id)."""
-    out, unknown = [], False
+def _iter_candidates(state, home, flag):
+    """Where this session's transcript might be, cheapest first: the recorded
+    path, the derived one, and only then every
+    <home>/.claude/projects/*/<session_id>.jsonl (only for a plain id). Lazy, so
+    a caller that finds the file at the recorded path never lists the projects
+    folder. Sets flag["unknown"] when looking was inconclusive."""
     t = state.get("transcript")
     if isinstance(t, str) and t:
         p = Path(t)
-        out.append(p)
+        yield p
         if not p.is_absolute():
-            unknown = True          # relative to who knows what
+            flag["unknown"] = True          # relative to who knows what
     sid, cwd = state.get("session_id"), state.get("cwd")
     home = Path(home) if home is not None else Path.home()
     if isinstance(sid, str) and sid and isinstance(cwd, str) and cwd:
-        out.append(home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl")
+        yield home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl"
     if isinstance(sid, str) and _SAFE_ID.fullmatch(sid):
         projects = home / ".claude" / "projects"
         try:
             with os.scandir(projects) as it:
                 for ent in it:
-                    out.append(projects / ent.name / f"{sid}.jsonl")
+                    yield projects / ent.name / f"{sid}.jsonl"
         except (FileNotFoundError, NotADirectoryError):
             pass
         except OSError:
-            unknown = True
-    return out, unknown
+            flag["unknown"] = True
+
+
+def _candidates(state, home):
+    """(every candidate path, whether looking was inconclusive)."""
+    flag = {"unknown": False}
+    out = list(_iter_candidates(state, home, flag))
+    return out, flag["unknown"]
 
 
 def transcript_state(state, home=None):
     """"present" if a transcript for this session is a regular file, "gone" if
     it certainly is not anywhere, "unknown" if that could not be told."""
-    cands, unknown = _candidates(state, home)
-    for p in cands:
+    flag = {"unknown": False}
+    for p in _iter_candidates(state, home, flag):
         try:
             st = os.lstat(p)
         except (FileNotFoundError, NotADirectoryError):
             continue
         except (OSError, ValueError):
-            unknown = True
+            flag["unknown"] = True
             continue
         if stat.S_ISREG(st.st_mode):
-            return "present"
-        unknown = True              # a link or something else: do not guess
+            return "present"        # the first one found ends the search
+        flag["unknown"] = True      # a link or something else: do not guess
+    unknown = flag["unknown"]
     if not unknown:
         # "Gone" must be a real finding. With no projects folder to search, only
         # a recorded path whose own folder exists can say the file is absent.

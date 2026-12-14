@@ -987,6 +987,18 @@ def stale_flag_case():
     check("a live session serves its question",
           board.open_question(qd, st, now, is_claude=lambda p: True) == '{"question": "?"}')
     check("an empty state passes through", board.served_state({"empty": True}, now) == {"empty": True})
+    two = {"session_id": "s", "pid": 4242, "updated": now, "nodes": {
+        "root": {"id": "root", "status": "idle"},
+        "a": {"id": "a", "status": "running"}, "b": {"id": "b", "status": "done"},
+        "c": {"id": "c", "status": "spawning"}}}
+    gone = board.served_state(two, now, is_claude=lambda p: False)
+    check("a dead session serves its running agents as orphaned",
+          [gone["nodes"][k]["status"] for k in "abc"] == ["orphaned", "done", "orphaned"], gone["nodes"])
+    check("serving a dead session leaves the input untouched",
+          [two["nodes"][k]["status"] for k in "abc"] == ["running", "done", "spawning"], two["nodes"])
+    kept = board.served_state(two, now, is_claude=lambda p: True)
+    check("a live session's nodes pass through unchanged",
+          [kept["nodes"][k]["status"] for k in "abc"] == ["running", "done", "spawning"], kept["nodes"])
 
     # A hand-edited pid must not break the rail for every session.
     for bad in ("abc", [1], {"pid": 1}, "4242"):
@@ -1044,7 +1056,9 @@ def stale_flag_case():
     bad.write_text(json.dumps(st))
     mangled = roots / "gamma" / ".claude" / "maestro" / "cccc4444"
     mangled.mkdir(parents=True)
-    (mangled / "state.json").write_text('{"nodes": ["not", "a", "dict"]}')
+    (mangled / "state.json").write_text(json.dumps(
+        {"session_id": "cccc4444-0000-0000-0000-000000000000", "pid": int(ENV["MAESTRO_CLAUDE_PID"]),
+         "updated": now, "nodes": ["not", "a", "dict"]}))      # live, and raises in the row builder
     odd = roots / "delta" / ".claude" / "maestro" / "dddd5555"
     odd.mkdir(parents=True)
     (odd / "state.json").write_text('{"nodes": {}, "updated": "yesterday"}')
@@ -1072,6 +1086,10 @@ def stale_flag_case():
     check("the snapshot decides liveness", by_repo.get("alpha", {}).get("liveSession") is True, by_repo)
     check("a ledger with a malformed pid is not live, so not on the rail, and not an error",
           isinstance(rows, list) and "beta" not in by_repo, rows)
+    beta_dir = roots / "beta" / ".claude" / "maestro" / "bbbb3333"
+    beta_row = board.summarise(roots / "beta", beta_dir, is_claude=lambda p: True)
+    check("the malformed pid was judged not live, not skipped by an error",
+          beta_row is not None and beta_row["liveSession"] is False, beta_row)
     check("a ledger that cannot be summarised is skipped, the rest still listed",
           "gamma" not in by_repo and "alpha" in by_repo, sorted(by_repo))
     delta_row = board.summarise(roots / "delta", odd, is_claude=lambda p: False)

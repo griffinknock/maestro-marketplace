@@ -10,10 +10,12 @@ music transport.
 """
 import argparse
 import json
+import math
 import mimetypes
 import os
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -204,6 +206,13 @@ def served_state(state, now, is_claude=proc.is_claude):
     out["liveSession"] = session_live(state, now, is_claude)
     if not out["liveSession"]:
         out["needs_input"] = False
+        nodes = state.get("nodes")
+        if isinstance(nodes, dict):
+            # A dead session has no running agents: show the ledger's own word
+            # for a node whose stop never arrived. Copies only; nothing is written.
+            out["nodes"] = {k: ({**n, "status": "orphaned"} if isinstance(n, dict)
+                                and n.get("status") in ("running", "spawning") else n)
+                            for k, n in nodes.items()}
     return out
 
 
@@ -240,11 +249,21 @@ def _desc(n):
 def handoff_title(d):
     """The text after '# Handoff — ' on the first line of this session's
     handoff file, or None."""
+    fd = None
     try:
-        with open(Path(d).parent / "handoffs" / f"{Path(d).name}.md", encoding="utf-8") as f:
-            first = f.readline().strip()
+        fd = os.open(Path(d).parent / "handoffs" / f"{Path(d).name}.md",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        line = os.read(fd, 4097).split(b"\n", 1)[0]
+        if len(line) > 4096:
+            return None
+        first = line.decode("utf-8").strip()
     except (OSError, ValueError):
         return None
+    finally:
+        if fd is not None:
+            os.close(fd)
     prefix = "# Handoff \u2014 "
     if first.startswith(prefix) and first[len(prefix):].strip():
         return first[len(prefix):].strip()
@@ -329,27 +348,30 @@ def _scan(extra=None, now=None, home=None, want_history=True):
     live, ended = [], []
     for repo in repos(extra):
         for d in sessions_in(repo):
-            if not SESSION_DIR.match(d.name) or d.is_symlink():
+            if not SESSION_DIR.fullmatch(d.name) or d.is_symlink():
                 continue
             try:
                 s = json.loads((d / "state.json").read_text())
                 if not isinstance(s, dict):
                     continue
+                sid = s.get("session_id")
                 if session_live(s, now, lambda p: p in snap):
                     live.append(_row(repo, d, s, True, now))
-                elif want_history and resumable(s, home):
+                elif want_history and isinstance(sid, str) and sid and resumable(s, home):
                     row = _row(repo, d, s, False, now)
                     root = (s.get("nodes") or {}).get("root")
                     e = root.get("ended") if isinstance(root, dict) else None
                     if not isinstance(e, (int, float)) or isinstance(e, bool):
                         e = last_update(s, d)
-                    if e == float("inf"):
-                        e = 0
+                    if not math.isfinite(e):
+                        e = last_update(s, d)
+                        if not math.isfinite(e):
+                            e = 0
                     ended.append({
                         "id": str(d), "session": s.get("session_id"),
                         "name": row["name"], "repo": str(repo), "repoName": repo.name,
                         "endedAt": e, "line": row["line"]})
-            except (OSError, ValueError, AttributeError, TypeError):
+            except (OSError, ValueError, AttributeError, TypeError, RecursionError):
                 continue            # a hand-edited ledger must not empty the rail
     live.sort(key=lambda r: (not r["needsInput"], -(r["updated"] or 0)))
     ended.sort(key=lambda r: -r["endedAt"])

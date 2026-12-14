@@ -37,6 +37,18 @@ DEAD_STALE = "cccc0003-0000-0000-0000-000000000000"
 DEAD_GONE = "dddd0004-0000-0000-0000-000000000000"
 ENDED = "eeee0005-0000-0000-0000-000000000000"
 
+NAN1 = "1111aa01-0000-0000-0000-000000000000"
+NAN2 = "1111aa02-0000-0000-0000-000000000000"
+NAN3 = "1111aa03-0000-0000-0000-000000000000"
+BADEND = "2222bb01-0000-0000-0000-000000000000"      # ended, resumable, malformed
+BADLIVE = "2222bb02-0000-0000-0000-000000000000"     # live, malformed
+DEEP = "3333cc01-0000-0000-0000-000000000000"        # nested past the recursion limit
+LINKED = "4444dd01-0000-0000-0000-000000000000"      # session folder that is a symlink
+NOTES_SID = "5555ee01-0000-0000-0000-000000000000"
+ARCHIVE_SID = "5555ee02-0000-0000-0000-000000000000"
+NEWLINE = "6666ff01-0000-0000-0000-000000000000"
+NOSID = "7777aa01-0000-0000-0000-000000000000"
+
 now = time.time()
 root = Path(tempfile.mkdtemp(prefix="maestro-history-roots-"))
 home = Path(tempfile.mkdtemp(prefix="maestro-history-home-"))
@@ -83,8 +95,47 @@ ended = session(ENDED, {"e1": agent("e1", "done", "something else", 1)},
                 root_status="done", ended=now - 100)
 (base / "handoffs").mkdir()
 (base / "handoffs" / f"{ENDED[:8]}.md").write_text("# Handoff — ship the résumé parser\nbody\n", encoding="utf-8")
-(base / "notes").mkdir()                       # not a session folder: ignored
-(base / "notes" / "state.json").write_text("{}")
+
+# hand-edited ended ledgers: a browser's .json() rejects NaN and Infinity
+for sid, bad, off in ((NAN1, float("nan"), 200), (NAN2, float("inf"), 210), (NAN3, float("-inf"), 220)):
+    session(sid, {"n": agent("n", "done", "n", 1)}, pid=222, root_status="done",
+            updated=now - off, ended=bad)
+# a malformed ledger that is ended and resumable, and one that is live
+for sid, pid, tr in ((BADEND, 222, True), (BADLIVE, 111, False)):
+    d = session(sid, {}, pid=pid, transcript=tr)
+    st = json.loads((d / "state.json").read_text())
+    st["nodes"] = {"root": "x"}
+    (d / "state.json").write_text(json.dumps(st))
+# a ledger with no session id never appears in History, whatever its transcript
+nos = session(NOSID, {}, pid=222)
+st = json.loads((nos / "state.json").read_text())
+st.pop("session_id")
+(base / "nosessio").mkdir()
+(base / "nosessio" / "state.json").write_text(json.dumps(st))
+for f in nos.iterdir():
+    f.unlink()
+nos.rmdir()
+# a nested-past-the-recursion-limit ledger is skipped, the rest still listed
+(base / DEEP[:8]).mkdir()
+(base / DEEP[:8] / "state.json").write_text('{"a":' * 200000)
+# folders whose names are not session names, holding live-looking or resumable ledgers
+for name, sid, pid in (("notes", NOTES_SID, 111), ("archive", ARCHIVE_SID, 222), (NEWLINE[:8] + "\n", NEWLINE, 222)):
+    d = base / name
+    d.mkdir()
+    t = home / ".claude" / "projects" / "p" / f"{sid}.jsonl"
+    t.write_text("{}\n")
+    (d / "state.json").write_text(json.dumps({
+        "session_id": sid, "cwd": str(repo), "updated": now, "pid": pid, "transcript": str(t),
+        "nodes": {"root": {"id": "root", "status": "idle"}}}))
+# a session folder that is a symlink to a real ledger folder
+real = root / "elsewhere" / "realdir"
+real.mkdir(parents=True)
+t = home / ".claude" / "projects" / "p" / f"{LINKED}.jsonl"
+t.write_text("{}\n")
+(real / "state.json").write_text(json.dumps({
+    "session_id": LINKED, "cwd": str(repo), "updated": now, "pid": 222, "transcript": str(t),
+    "nodes": {"root": {"id": "root", "status": "idle"}}}))
+os.symlink(real, base / LINKED[:8])
 
 board.proc.claude_pids = lambda: {111}
 os.environ["MAESTRO_ROOTS"] = str(root / "none")
@@ -97,9 +148,22 @@ check("with none running it says the latest", rows[1]["line"] == "trace the rule
 s = board.summarise(repo, stale, is_claude=lambda p: False)
 check("a dead session never shows agents as running", s["live"] == 0 and s["liveSession"] is False, s)
 h = board.history(root, home=home)
-check("history is ended sessions that can be resumed", [x["session"] for x in h] == [ENDED, DEAD_STALE], h)
+EXPECT = [ENDED, NAN1, NAN2, NAN3, DEAD_STALE]
+check("history is ended sessions that can be resumed", [x["session"] for x in h] == EXPECT, h)
+check("a non-finite `ended` falls back to the last update", all(
+    isinstance(x["endedAt"], float) and abs(x["endedAt"]) != float("inf") and x["endedAt"] == x["endedAt"]
+    for x in h if x["session"] in (NAN1, NAN2, NAN3)), h)
+check("a malformed ledger, ended or live, does not empty the rail or History",
+      all(x["session"] != BADEND for x in h) and [r["session"] for r in rows] == [LIVE_A, LIVE_B], (h, rows))
+check("a ledger with no session id is not in History", all(
+    not x["id"].endswith("nosessio") and x["session"] != NOSID for x in h), h)
+check("a folder that is not a session name is not listed", all(
+    x["session"] not in (NOTES_SID, ARCHIVE_SID, NEWLINE) for x in h)
+    and all(r["session"] not in (NOTES_SID, ARCHIVE_SID, NEWLINE) for r in rows), (h, rows))
+check("a session folder that is a symlink is not listed", all(
+    x["session"] != LINKED for x in h) and all(r["session"] != LINKED for r in rows), (h, rows))
 check("an ended session shows its handoff title", h[0]["line"] == "ship the résumé parser", h[0])
-check("else its latest dispatch label", h[1]["line"] == "old stale agent", h[1])
+check("else its latest dispatch label", h[-1]["line"] == "old stale agent", h[-1])
 check("a session with no transcript is not in history", all(x["session"] != DEAD_GONE for x in h))
 check("your own name wins", board.one_line({"nodes": {}}, {"name": "Checkout"}, liveA, True) == "Checkout")
 check("nothing dispatched says so", board.one_line({"nodes": {"root": {}}}, {}, liveB, True) == "no agents dispatched")
@@ -115,6 +179,15 @@ except Exception as e:
     got = f"raised {type(e).__name__}"
 check("odd node data is treated as absent", got == "fine", got)
 
+# handoff_title reads only a plain file, and only a short first line.
+(base / "handoffs" / "9999aa01.md").symlink_to(base / "handoffs" / f"{ENDED[:8]}.md")
+check("a symlinked handoff file is not read", board.handoff_title(base / "9999aa01") is None)
+(base / "handoffs" / "9999aa02.md").write_text("# Handoff \u2014 " + "x" * 5000 + "\n", encoding="utf-8")
+check("a first line over 4096 characters is not read", board.handoff_title(base / "9999aa02") is None)
+os.mkfifo(base / "handoffs" / "9999aa03.md")
+check("a FIFO is not read", board.handoff_title(base / "9999aa03") is None)
+check("a plain handoff is read", board.handoff_title(base / ENDED[:8]) == "ship the r\u00e9sum\u00e9 parser")
+
 # Through the server. History reads the real home unless told otherwise:
 # point Path.home at the temp home for this process.
 Path.home = classmethod(lambda cls: home)
@@ -124,17 +197,66 @@ port = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
-def get(path):
+def raw(path):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as r:
-        return json.loads(r.read())
+        return r.read().decode()
+
+
+def get(path):
+    return json.loads(raw(path))
 
 
 try:
     o = get("/api/orchestrations")
-    check("the rail payload counts history", o["historyCount"] == 2 and len(o["orchestrations"]) == 2, o)
-    check("the history endpoint", [x["session"] for x in get("/api/history")["history"]] == [ENDED, DEAD_STALE])
+    check("the rail payload counts history", o["historyCount"] == len(EXPECT) and len(o["orchestrations"]) == 2, o)
+    check("the history endpoint", [x["session"] for x in get("/api/history")["history"]] == EXPECT)
+    body = raw("/api/history") + raw("/api/orchestrations")
+    check("the bodies hold no NaN or Infinity", "NaN" not in body and "Infinity" not in body)
 finally:
     srv.shutdown()
+
+# Cost: History must not scan the projects folder for a session whose
+# transcript is at its recorded path, and costs a constant few calls per session.
+bulk_root = Path(tempfile.mkdtemp(prefix="maestro-history-bulk-"))
+bulk_home = Path(tempfile.mkdtemp(prefix="maestro-history-bulkhome-"))
+bulk_base = bulk_root / "big" / ".claude" / "maestro"
+(bulk_root / "big" / ".git").mkdir(parents=True)
+N = 200
+for i in range(N):
+    (bulk_home / ".claude" / "projects" / f"proj{i}").mkdir(parents=True)
+    sid = f"{i:08x}-0000-0000-0000-000000000000"
+    t = bulk_home / ".claude" / "projects" / f"proj{i}" / f"{sid}.jsonl"
+    t.write_text("{}\n")
+    d = bulk_base / sid[:8]
+    d.mkdir(parents=True)
+    (d / "state.json").write_text(json.dumps({
+        "session_id": sid, "cwd": "/x", "updated": now - i, "pid": 222, "transcript": str(t),
+        "nodes": {"root": {"id": "root", "status": "done"}}}))
+scans, lstats = [], []
+real_scandir, real_lstat = os.scandir, os.lstat
+
+
+def counting_scandir(p=".", *a, **k):
+    if str(p).endswith("projects"):
+        scans.append(str(p))
+    return real_scandir(p, *a, **k)
+
+
+def counting_lstat(p, *a, **k):
+    lstats.append(str(p))
+    return real_lstat(p, *a, **k)
+
+
+os.scandir, os.lstat = counting_scandir, counting_lstat
+try:
+    hb = board.history(bulk_root, home=bulk_home)
+finally:
+    os.scandir, os.lstat = real_scandir, real_lstat
+check("the bulk fixtures are all in History", len(hb) == N, len(hb))
+check("history does not list the projects folder when transcripts are at their recorded paths",
+      len(scans) == 0, len(scans))
+check("history makes a small constant number of lstat calls per session",
+      len(lstats) <= 6 * N, len(lstats) / N)
 
 print()
 if FAILURES:
