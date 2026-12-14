@@ -11,17 +11,21 @@ The rule, for a session folder under <repo>/.claude/maestro/<id>/:
 
 It never deletes what Maestro did not write. Only the ten names in
 MAESTRO_FILES, only as regular files directly inside a session folder, never
-through a symlink; a folder is removed only if that leaves it empty. Only folders named like a
-session id whose state.json has a ledger's shape are considered at all. Anything
-unclear (an unreadable state.json, an unreadable `current`, a failed stat) is
-kept. Standard library only; imports proc, never board or ledger. No output and
-no side effects on import.
+through a symlink; a folder is removed only if that leaves it empty. Only
+folders named like a session id whose state.json has a ledger's shape are
+considered at all. Anything unclear (an unreadable state.json, `current` or
+transcript folder, a process that cannot be identified, a failed stat) is
+kept: every judgement is three-way and "unknown" keeps the folder. Standard
+library only; imports proc, never board or ledger. No output and no side
+effects on import.
 
     retention.py [--apply] ROOT...   report (and with --apply, remove) per repo
 """
 import json
 import os
 import re
+import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -36,6 +40,7 @@ EVENTS_TTL = 7 * 86400
 # (or "nosessio" when a hook call had none). Anything else under
 # .claude/maestro is the user's own and is never considered.
 SESSION_DIR = re.compile(r"^(?:[0-9a-f]{8}|nosessio)$")
+_SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def session_live(state, now, is_claude=proc.is_claude):
@@ -59,9 +64,94 @@ def session_live(state, now, is_claude=proc.is_claude):
     return isinstance(updated, (int, float)) and now - updated <= 86400
 
 
+def pid_is_claude(pid):
+    """True if `pid` is a claude process, False if it is certainly not, None
+    when that cannot be told (no `ps`, a failed or unparseable answer)."""
+    alive = proc.pid_alive(pid)
+    if alive is not True:
+        return alive                # False (gone) or None (unknown)
+    try:
+        r = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    cmd = r.stdout.strip()
+    if r.returncode != 0 or not cmd:
+        return None
+    return proc._is_claude_cmd(cmd)
+
+
+def _live(state, now, d, is_claude):
+    """True live, False ended, None unknown. Unknown keeps the folder."""
+    sid = state.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return False
+    root = (state.get("nodes") or {}).get("root")
+    if isinstance(root, dict) and root.get("status") == "done":
+        return False
+    pid = state.get("pid")
+    if pid is not None:
+        if not isinstance(pid, int) or isinstance(pid, bool):
+            return None
+        r = is_claude(pid)
+        return None if r is None else bool(r)
+    return now - last_update(state, d) <= 86400
+
+
+def _candidates(state, home):
+    """(paths where this session's transcript might be, whether looking was
+    inconclusive). The recorded path, the derived one, and every
+    <home>/.claude/projects/*/<session_id>.jsonl (only for a plain id)."""
+    out, unknown = [], False
+    t = state.get("transcript")
+    if isinstance(t, str) and t:
+        p = Path(t)
+        out.append(p)
+        if not p.is_absolute():
+            unknown = True          # relative to who knows what
+    sid, cwd = state.get("session_id"), state.get("cwd")
+    home = Path(home) if home is not None else Path.home()
+    if isinstance(sid, str) and sid and isinstance(cwd, str) and cwd:
+        out.append(home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl")
+    if isinstance(sid, str) and _SAFE_ID.match(sid):
+        projects = home / ".claude" / "projects"
+        try:
+            with os.scandir(projects) as it:
+                for ent in it:
+                    out.append(projects / ent.name / f"{sid}.jsonl")
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            unknown = True
+    return out, unknown
+
+
+def transcript_state(state, home=None):
+    """"present" if a transcript for this session is a regular file, "gone" if
+    it certainly is not anywhere, "unknown" if that could not be told."""
+    cands, unknown = _candidates(state, home)
+    for p in cands:
+        try:
+            st = os.lstat(p)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            unknown = True
+            continue
+        if stat.S_ISREG(st.st_mode):
+            return "present"
+        unknown = True              # a link or something else: do not guess
+    return "unknown" if unknown else "gone"
+
+
 def transcript_path(state, home=None):
-    """Where Claude Code keeps this session's transcript: the recorded path,
-    else the one derived from cwd and session id; None if neither is known."""
+    """Where Claude Code keeps this session's transcript: the first candidate
+    that is a regular file, else the recorded path, else the derived one; None
+    if neither is known."""
+    cands, _ = _candidates(state, home)
+    for p in cands:
+        if _is_file(p):
+            return p
     t = state.get("transcript")
     if isinstance(t, str) and t:
         return Path(t)
@@ -88,8 +178,7 @@ def _is_dir(p):
 
 
 def resumable(state, home=None):
-    p = transcript_path(state, home)
-    return p is not None and _is_file(p)
+    return transcript_state(state, home) == "present"
 
 
 def last_update(state, d):
@@ -112,7 +201,7 @@ def _read_state(d):
         return None
     try:
         s = json.loads(f.read_text())
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if isinstance(s, dict) and isinstance(s.get("nodes"), dict) and "root" in s["nodes"]:
         return s
@@ -120,12 +209,21 @@ def _read_state(d):
 
 
 def _current(maestro):
-    """The resolved folder `current` names, or None."""
+    """(ok, folder): the resolved folder `current` names. A missing file is
+    (True, None). One that is unreadable, empty or not an absolute path is
+    doubt: (False, None)."""
     try:
         txt = (Path(maestro) / "current").read_text().strip()
-        return Path(txt).resolve() if txt else None
+    except FileNotFoundError:
+        return True, None
+    except (OSError, ValueError):
+        return False, None
+    if not txt or not os.path.isabs(txt):
+        return False, None
+    try:
+        return True, Path(txt).resolve()
     except (OSError, ValueError, RuntimeError):
-        return None
+        return False, None
 
 
 def _size(f):
@@ -135,14 +233,18 @@ def _size(f):
         return 0
 
 
-def plan(repo, now, is_claude=proc.is_claude, home=None):
+def plan(repo, now, is_claude=None, home=None):
     """One entry per session folder under <repo>/.claude/maestro that will
     change: {"dir", "action": "delete" | "trim", "files", "bytes"}. Deletes
-    nothing."""
-    maestro = Path(repo) / ".claude" / "maestro"
-    if not _is_dir(maestro):
+    nothing. `is_claude(pid)` may answer True, False or None (unknown)."""
+    is_claude = is_claude or pid_is_claude
+    claude_dir = Path(repo) / ".claude"
+    maestro = claude_dir / "maestro"
+    if not _is_dir(claude_dir) or not _is_dir(maestro):
         return []
-    cur = _current(maestro)
+    ok, cur = _current(maestro)
+    if not ok:
+        return []
     out = []
     try:
         names = sorted(os.listdir(maestro))
@@ -150,7 +252,7 @@ def plan(repo, now, is_claude=proc.is_claude, home=None):
         return []
     for name in names:
         d = maestro / name
-        if not SESSION_DIR.match(name) or not _is_dir(d):
+        if not SESSION_DIR.fullmatch(name) or not _is_dir(d):
             continue
         state = _read_state(d)
         if state is None:
@@ -158,11 +260,12 @@ def plan(repo, now, is_claude=proc.is_claude, home=None):
         try:
             if cur is not None and d.resolve() == cur:
                 continue
-            if session_live(state, now, is_claude):
-                continue
-            if not resumable(state, home):
+            if _live(state, now, d, is_claude) is not False:
+                continue            # live, or unknown: keep
+            ts = transcript_state(state, home)
+            if ts == "gone":
                 action, names_ = "delete", MAESTRO_FILES
-            elif (now - last_update(state, d) > EVENTS_TTL
+            elif (ts == "present" and now - last_update(state, d) > EVENTS_TTL
                   and _is_file(d / "events.jsonl")):
                 action, names_ = "trim", ("events.jsonl",)
             else:
@@ -176,45 +279,74 @@ def plan(repo, now, is_claude=proc.is_claude, home=None):
     return out
 
 
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+
+
 def apply(entries):
-    """Remove what plan() listed. Each file is re-checked as a regular file,
-    named one of MAESTRO_FILES, directly in its entry's folder; a failure
-    skips that file. A "delete" entry's folder goes only if now empty. Returns
-    what was actually removed."""
+    """Remove what plan() listed, without ever resolving a path: the chain
+    repo / .claude / maestro / <session> is opened with directory descriptors,
+    each step refusing a symlink, so a folder swapped for a link after planning
+    is not followed. Each file must be named one of MAESTRO_FILES, directly in
+    its entry's folder, and a regular file by lstat; a failure skips that file
+    (an entry whose chain cannot be opened is skipped whole). A "delete"
+    entry's folder goes only if now empty. Returns what was actually removed."""
     sessions = trimmed = nbytes = 0
     for e in entries:
         d = Path(e["dir"])
-        removed = 0
-        for f in e["files"]:
-            f = Path(f)
-            if f.name not in MAESTRO_FILES or f.parent != d or not _is_file(f):
-                continue
-            size = _size(f)
+        if (d.parent.name != "maestro" or d.parent.parent.name != ".claude"
+                or not SESSION_DIR.fullmatch(d.name)):
+            continue
+        repo = d.parent.parent.parent
+        fds = []
+        try:
             try:
-                os.unlink(f)
+                fds.append(os.open(repo, _DIR_FLAGS))
+                for part in (".claude", "maestro", d.name):
+                    fds.append(os.open(part, _DIR_FLAGS | os.O_NOFOLLOW, dir_fd=fds[-1]))
             except OSError:
                 continue
-            removed += 1
-            nbytes += size
-        if removed:
+            mfd, sfd = fds[2], fds[3]
+            removed = 0
+            for f in e["files"]:
+                f = Path(f)
+                if f.name not in MAESTRO_FILES or f.parent != d:
+                    continue
+                try:
+                    st = os.lstat(f.name, dir_fd=sfd)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    os.unlink(f.name, dir_fd=sfd)
+                except OSError:
+                    continue
+                removed += 1
+                nbytes += st.st_size
+            if removed:
+                if e["action"] == "delete":
+                    sessions += 1
+                elif e["action"] == "trim":
+                    trimmed += 1
             if e["action"] == "delete":
-                sessions += 1
-            elif e["action"] == "trim":
-                trimmed += 1
-        if e["action"] == "delete" and _is_dir(d):
-            try:
-                os.rmdir(d)         # fails, harmlessly, if anything is left
-            except OSError:
-                pass
+                try:
+                    os.rmdir(d.name, dir_fd=mfd)    # fails if anything is left
+                except OSError:
+                    pass
+        finally:
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     return {"sessions": sessions, "trimmed": trimmed, "bytes": nbytes}
 
 
 def repos_under(root):
-    """`root` if it has .claude/maestro, plus each immediate non-hidden child
-    directory that has one; sorted."""
+    """`root` if it has a real .claude/maestro, plus each immediate non-hidden
+    child directory that has one (never through a symlink); sorted."""
+    def has(r):
+        return _is_dir(r / ".claude") and _is_dir(r / ".claude" / "maestro")
     root = Path(root)
     found = []
-    if _is_dir(root / ".claude" / "maestro"):
+    if has(root):
         found.append(root)
     try:
         kids = sorted(os.listdir(root))
@@ -224,7 +356,7 @@ def repos_under(root):
         c = root / k
         if k.startswith(".") or not _is_dir(c):
             continue
-        if _is_dir(c / ".claude" / "maestro"):
+        if has(c):
             found.append(c)
     return sorted(found)
 
@@ -247,14 +379,20 @@ def main(argv):
             continue
         for repo in repos_under(root):
             entries = plan(repo, now)
-            s = sum(1 for e in entries if e["action"] == "delete")
-            t = sum(1 for e in entries if e["action"] == "trim")
-            b = sum(e["bytes"] for e in entries)
-            print(f"{repo}: {s} session(s) to remove, {t} log(s) to trim, {_mb(b)}")
-            tot_s, tot_t, tot_b = tot_s + s, tot_t + t, tot_b + b
             if do_apply:
-                apply(entries)
-    print(f"total: {tot_s} session(s) to remove, {tot_t} log(s) to trim, {_mb(tot_b)}")
+                got = apply(entries)
+                s, t, b = got["sessions"], got["trimmed"], got["bytes"]
+                print(f"{repo}: removed {s} session(s), trimmed {t} log(s), {_mb(b)}")
+            else:
+                s = sum(1 for e in entries if e["action"] == "delete")
+                t = sum(1 for e in entries if e["action"] == "trim")
+                b = sum(e["bytes"] for e in entries)
+                print(f"{repo}: {s} session(s) to remove, {t} log(s) to trim, {_mb(b)}")
+            tot_s, tot_t, tot_b = tot_s + s, tot_t + t, tot_b + b
+    if do_apply:
+        print(f"total: removed {tot_s} session(s), trimmed {tot_t} log(s), {_mb(tot_b)}")
+    else:
+        print(f"total: {tot_s} session(s) to remove, {tot_t} log(s) to trim, {_mb(tot_b)}")
     return 0
 
 

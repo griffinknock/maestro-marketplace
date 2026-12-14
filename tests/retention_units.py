@@ -9,6 +9,8 @@ directory. Exit code is 0 when every check passes.
 """
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from replay import PLUGIN
 
 sys.path.insert(0, str(PLUGIN))
+import proc
 import retention
 
 FAILURES = []
@@ -69,6 +72,18 @@ def make_transcript(sid):
     return p
 
 
+def guard(name, fn):
+    """check(name, fn() is True), where an exception is a failure, not a crash."""
+    try:
+        ok, detail = fn(), ""
+    except Exception as ex:             # noqa: BLE001
+        ok, detail = False, f"{type(ex).__name__}: {ex}"
+    check(name, ok is True, detail)
+
+
+LEDGER = lambda **kw: {"nodes": {"root": {}}, **kw}
+
+
 def run_cli(*args):
     env = {k: v for k, v in os.environ.items() if k != "MAESTRO_CLAUDE_PID"}
     env["HOME"] = str(home)
@@ -96,7 +111,8 @@ trim = session(ws, "a0000003", sid="trim", updated=now - 9 * 86400, transcript=m
 live = session(ws, "a0000004", sid="live", updated=old, pid=111)          # months old, process alive
 cur  = session(ws, "a0000005", sid="curr", updated=old); (ws / ".claude/maestro/current").write_text(str(cur))
 bad  = ws / ".claude/maestro/a0000006"; bad.mkdir(); (bad / "state.json").write_text("{not json"); (bad / "events.jsonl").write_text("x")
-outside = tmp / "outside"; outside.mkdir(); (outside / "state.json").write_text("{}")
+outside = tmp / "outside"; outside.mkdir()
+(outside / "state.json").write_text(json.dumps(LEDGER(session_id="o", updated=old)))
 (ws / ".claude/maestro/a0000007").symlink_to(outside)                       # a session folder that is a symlink
 linkfile = session(ws, "a0000008", sid="lnkf", updated=old); (linkfile / "verdict.txt").symlink_to(outside / "state.json")
 
@@ -141,21 +157,133 @@ e2 = [e for e in retention.plan(ws, now, is_claude=alive, home=home) if e["dir"]
 retention.apply(e2)
 check("a file turned into a link after planning is left alone", (outside / "state.json").exists() and (sw / "meta.json").is_symlink())
 
-# a symlinked .claude/maestro is never entered
+# a symlinked .claude/maestro is never entered (ledger-shaped, hex-named, so only the symlink check stops it)
 ws3 = tmp / "ws3"; (ws3 / ".claude").mkdir(parents=True)
 real = tmp / "realmaestro"; real.mkdir(); session_dir = real / "dead0000"; session_dir.mkdir()
-(session_dir / "state.json").write_text(json.dumps({"session_id": "d", "updated": old}))
+(session_dir / "state.json").write_text(json.dumps(LEDGER(session_id="d", updated=old)))
 (ws3 / ".claude/maestro").symlink_to(real)
 check("a symlinked maestro folder plans nothing", retention.plan(ws3, now, is_claude=alive, home=home) == [])
 
-# an unreadable or missing `current` means no current session
+# `current`: missing is none; present but unreadable, empty or relative is doubt, so plan nothing
 ws4 = new_ws(tmp, "ws4"); d4 = session(ws4, "dead0000", sid="d4", updated=old)
+check("a missing current is no current session", len(retention.plan(ws4, now, is_claude=alive, home=home)) == 1)
 (ws4 / ".claude/maestro/current").mkdir()
-check("an unreadable current is no current session", len(retention.plan(ws4, now, is_claude=alive, home=home)) == 1)
+check("an unreadable current plans nothing", retention.plan(ws4, now, is_claude=alive, home=home) == [])
+(ws4 / ".claude/maestro/current").rmdir()
+(ws4 / ".claude/maestro/current").write_text("   \n")
+check("an empty current plans nothing", retention.plan(ws4, now, is_claude=alive, home=home) == [])
+(ws4 / ".claude/maestro/current").write_text("dead0000")
+check("a relative current plans nothing", retention.plan(ws4, now, is_claude=alive, home=home) == [])
 
 real2 = tmp / "real2"; real2.mkdir(); ws5 = tmp / "ws5"; (ws5 / ".claude").mkdir(parents=True)
 (ws5 / ".claude/maestro").symlink_to(real2)
 check("repos_under skips a symlinked maestro folder", retention.repos_under(ws5) == [])
+
+# I1: a symlinked <repo>/.claude is never followed
+par10 = tmp / "par10"; par10.mkdir(); repo10 = par10 / "repo"; repo10.mkdir()
+realclaude = tmp / "realclaude"; (realclaude / "maestro").mkdir(parents=True)
+(repo10 / ".claude").symlink_to(realclaude)
+sd = realclaude / "maestro" / "b0000010"; sd.mkdir()
+(sd / "state.json").write_text(json.dumps(LEDGER(session_id="x", updated=old)))
+check("a symlinked .claude plans nothing", retention.plan(repo10, now, is_claude=alive, home=home) == [])
+check("repos_under skips a symlinked .claude", retention.repos_under(par10) == [] and retention.repos_under(repo10) == [])
+
+# C1: a folder swapped for a symlink between plan and apply
+def user_files(d):
+    d.mkdir()
+    for n in ("state.json", "meta.json", "events.jsonl"):
+        (d / n).write_text("user")
+    return d
+
+
+ws6 = new_ws(tmp, "ws6"); d6 = session(ws6, "b0000001", sid="s6", updated=old)
+e6 = retention.plan(ws6, now, is_claude=alive, home=home)
+uf = user_files(tmp / "userfiles")
+shutil.rmtree(d6); d6.symlink_to(uf)
+retention.apply(e6)
+check("a session folder swapped for a link: the files it points at stay",
+      all((uf / n).exists() for n in ("state.json", "meta.json", "events.jsonl")))
+
+ws7 = new_ws(tmp, "ws7"); d7 = session(ws7, "b0000002", sid="s7", updated=old)
+e7 = retention.plan(ws7, now, is_claude=alive, home=home)
+outm = tmp / "outm"; outm.mkdir(); uf2 = user_files(outm / "b0000002")
+(ws7 / ".claude/maestro").rename(ws7 / ".claude/maestro.moved")
+(ws7 / ".claude/maestro").symlink_to(outm)
+retention.apply(e7)
+check("maestro swapped for a link: the files and the folder it points at stay",
+      uf2.is_dir() and all((uf2 / n).exists() for n in ("state.json", "meta.json", "events.jsonl")))
+check("an entry outside .claude/maestro is refused",
+      retention.apply([{"dir": uf, "action": "delete", "files": [uf / "state.json"], "bytes": 0}]) ==
+      {"sessions": 0, "trimmed": 0, "bytes": 0} and (uf / "state.json").exists())
+
+# C2: liveness is three-way; unknown keeps the folder
+ws8 = new_ws(tmp, "ws8")
+session(ws8, "b0000003", sid="s8a", updated=old, pid=4242, transcript=make_transcript("s8a"))
+session(ws8, "b0000004", sid="s8b", updated=old, pid=4242)
+check("pid unknown: kept with a transcript and without",
+      retention.plan(ws8, now, is_claude=lambda p: None, home=home) == [])
+check("pid known dead: planned", len(retention.plan(ws8, now, is_claude=lambda p: False, home=home)) == 2)
+ws8b = new_ws(tmp, "ws8b"); st = LEDGER(session_id="x", updated=old, pid="abc"); d8b = ws8b / ".claude/maestro/b0000005"; d8b.mkdir()
+(d8b / "state.json").write_text(json.dumps(st))
+check("a pid that is not an int is unknown: kept", retention.plan(ws8b, now, is_claude=alive, home=home) == [])
+guard("pid_alive of this process is True", lambda: proc.pid_alive(os.getpid()) is True)
+def _gone_pid():
+    c = subprocess.Popen([sys.executable, "-c", "pass"]); c.wait()
+    return proc.pid_alive(c.pid) is False
+guard("pid_alive of an exited, waited-on child is False", _gone_pid)
+guard("pid_alive of a non-pid is None", lambda: proc.pid_alive("x") is None and proc.pid_alive(0) is None and proc.pid_alive(True) is None)
+guard("pid_is_claude of a python process is False", lambda: retention.pid_is_claude(os.getpid()) is False)
+def _no_ps():
+    empty = tmp / "emptypath"; empty.mkdir()
+    code = ("import sys, os; sys.path.insert(0, sys.argv[1]); import retention; "
+            "print(retention.pid_is_claude(os.getpid()))")
+    env = {k: v for k, v in os.environ.items()}; env["PATH"] = str(empty)
+    r = subprocess.run([sys.executable, "-c", code, str(PLUGIN)], capture_output=True, text=True, env=env)
+    return r.stdout.strip() == "None"
+guard("pid_is_claude with no ps answers None", _no_ps)
+
+# C3: transcript_state is three-way; unknown keeps the folder
+ws9 = new_ws(tmp, "ws9")
+locked = home / ".claude/projects/locked"; locked.mkdir(parents=True)
+(locked / "x.jsonl").write_text("x")
+session(ws9, "b0000006", sid="s9", updated=old, transcript=locked / "x.jsonl")
+os.chmod(locked, 0)
+try:
+    plan9 = retention.plan(ws9, now, is_claude=alive, home=home)
+    st9 = retention.transcript_state({"transcript": str(locked / "x.jsonl")}, home)
+finally:
+    os.chmod(locked, stat.S_IRWXU)
+check("an unreadable transcript folder: the session is kept", plan9 == [], plan9)
+guard("and the state is unknown", lambda: st9 == "unknown")
+other = home / ".claude/projects/some-other-name"; other.mkdir(parents=True)
+(other / "othr1234.jsonl").write_text("x")
+ws9b = new_ws(tmp, "ws9b"); d9b = session(ws9b, "b0000007", sid="othr1234", cwd="/nowhere", updated=old)
+check("a transcript under another project folder name counts",
+      retention.resumable({"session_id": "othr1234", "cwd": "/nowhere"}, home) is True
+      and retention.transcript_path({"session_id": "othr1234", "cwd": "/nowhere"}, home) == other / "othr1234.jsonl")
+p9 = retention.plan(ws9b, now, is_claude=alive, home=home)
+check("and is planned at most as a trim", all(e["action"] == "trim" for e in p9) and len(p9) == 1, p9)
+ws9c = new_ws(tmp, "ws9c")
+(other / "link1234.jsonl").symlink_to(outside / "state.json")
+session(ws9c, "b0000008", sid="link1234", cwd="/nowhere", updated=old)
+check("a symlinked transcript keeps the session", retention.plan(ws9c, now, is_claude=alive, home=home) == [])
+(other / "decoy.jsonl").write_text("x")
+guard("a session id with * never reaches a glob",
+      lambda: retention.transcript_state({"session_id": "*", "cwd": ""}, home) == "gone"
+      and retention.transcript_state({"session_id": "a/b", "cwd": ""}, home) == "gone")
+
+# R4: safety minors
+ws11 = new_ws(tmp, "ws11")
+deep = ws11 / ".claude/maestro/b0000009"; deep.mkdir()
+(deep / "state.json").write_text("[" * 200000)
+(deep / "events.jsonl").write_text("x")
+guard("a deeply nested state.json is skipped, not a crash",
+      lambda: retention.plan(ws11, now, is_claude=alive, home=home) == [] and (deep / "events.jsonl").exists())
+check("a trailing newline is not a session name", retention.SESSION_DIR.fullmatch("abcdef12\n") is None
+      and retention.SESSION_DIR.fullmatch("abcdef12") is not None)
+nl = ws11 / ".claude/maestro/abcdef12\n"; nl.mkdir()
+(nl / "state.json").write_text(json.dumps(LEDGER(session_id="n", updated=old)))
+check("a folder named with a trailing newline is skipped", retention.plan(ws11, now, is_claude=alive, home=home) == [])
 
 # CLI
 parent = tmp / "parent"; parent.mkdir()
@@ -165,6 +293,7 @@ dead2_state = d2 / "state.json"
 r = run_cli(str(parent)); check("dry run by default", r.returncode == 0 and r.stdout.startswith("DRY RUN — nothing deleted") and dead2_state.exists(), r.stdout + r.stderr)
 check("reports per repo", "1 session(s) to remove" in r.stdout and "MB" in r.stdout, r.stdout)
 r = run_cli("--apply", str(parent)); check("--apply deletes", not dead2_state.exists() and "DRY RUN" not in r.stdout, r.stdout + r.stderr)
+check("--apply reports what was removed", "repo2: removed 1 session(s), trimmed 0 log(s)" in r.stdout and "to remove" not in r.stdout, r.stdout)
 check("a missing root is skipped", run_cli(str(tmp / "nope")).returncode == 0)
 check("repos_under finds the repo", retention.repos_under(parent) == [ws2])
 import board; check("board keeps the name", board.session_live is retention.session_live)

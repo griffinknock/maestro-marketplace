@@ -84,3 +84,19 @@ def is_claude(pid):
     """True when `pid` exists and its command basename is `claude`."""
     info = _ps_parent_of(pid)
     return bool(info) and _is_claude_cmd(info[1])
+
+
+def pid_alive(pid):
+    """True if a process with this pid exists, False if it certainly does not,
+    None when that cannot be told (or `pid` is not a positive int)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True                 # it exists; it is just not ours
+    except (OSError, OverflowError):
+        return None
+    return True
