@@ -371,8 +371,8 @@ start = {"hook_event_name": "SessionStart", "source": "startup", "session_id": S
 os.environ.pop("MAESTRO_RETENTION", None)
 check("a startup starts the prune", ledger.maybe_prune(start, dP, popen=fake) is True and len(calls) == 1)
 argv, kw = calls[0]
-check("it runs retention --apply on the repo", argv[1].endswith("retention.py") and argv[2:] == ["--apply", str(wsP)])
-check("detached and silent", kw.get("start_new_session") is True and kw.get("stdout") == subprocess.DEVNULL and kw.get("stdin") == subprocess.DEVNULL)
+check("it runs retention --apply on the repo", argv[1].endswith("retention.py") and argv[2:] == ["--apply", "--repo", str(wsP)])
+check("detached and silent", kw.get("start_new_session") is True and kw.get("stdout") == subprocess.DEVNULL and kw.get("stdin") == subprocess.DEVNULL and kw.get("stderr") == subprocess.DEVNULL)
 check("the stamp is written", (wsP / ".claude/maestro/.pruned-at").is_file())
 check("a second start the same day does nothing", ledger.maybe_prune(start, dP, popen=fake) is False and len(calls) == 1)
 os.utime(wsP / ".claude/maestro/.pruned-at", (time.time() - 90000,) * 2)
@@ -395,7 +395,16 @@ env = {**replay.ENV, "MAESTRO_RETENTION": "1", "HOME": str(home)}
 t0 = time.time()
 r = subprocess.run([sys.executable, str(PLUGIN / "ledger.py")], input=json.dumps({**start, "cwd": str(wsE)}),
                    capture_output=True, text=True, env=env)
-check("the hook returns at once and prints nothing", r.returncode == 0 and r.stderr == "" and "retention" not in r.stdout and r.stdout.count("\n") <= 1 and time.time() - t0 < 3, r.stdout + r.stderr)
+try:
+    out = json.loads(r.stdout)
+except ValueError:
+    out = {}
+hso = out.get("hookSpecificOutput", {})
+check("the hook returns at once and prints nothing",
+      r.returncode == 0 and r.stderr == "" and r.stdout.count("\n") == 1
+      and hso.get("hookEventName") == "SessionStart"
+      and hso.get("additionalContext", "").startswith("Maestro scripts:")
+      and time.time() - t0 < 3, r.stdout + r.stderr)
 
 
 def wait_until(fn, secs):
@@ -408,6 +417,63 @@ def wait_until(fn, secs):
 
 
 check("and the dead session there is gone soon after", wait_until(lambda: not deadE_state.exists(), 10))
+
+# the stamp is claimed atomically and never through a link
+def stamp_repo(name):
+    w = new_ws(tmp, name)
+    dd = w / ".claude/maestro/abcd00ee"; dd.mkdir()
+    return w, dd, w / ".claude/maestro/.pruned-at"
+
+
+calls.clear()
+wl, dl, sl = stamp_repo("wsLink")
+target = tmp / "precious.txt"; target.write_text("precious user data")
+os.utime(target, (time.time() - 2 * 86400,) * 2)
+sl.symlink_to(target)
+check("a stamp that is a symlink: no prune", ledger.maybe_prune(start, dl, popen=fake) is False and not calls)
+check("and its target is untouched, the link still a link",
+      target.read_text() == "precious user data" and sl.is_symlink())
+wd, dd_, sd = stamp_repo("wsDangle")
+gone = tmp / "not-there.txt"; sd.symlink_to(gone)
+check("a dangling stamp link: no prune and nothing created at its target",
+      ledger.maybe_prune(start, dd_, popen=fake) is False and not gone.exists() and not calls)
+wm, dm, _ = stamp_repo("wsLinkDir")
+real_m = tmp / "realmaestro"; shutil.move(str(wm / ".claude/maestro"), real_m)
+(wm / ".claude/maestro").symlink_to(real_m)
+check("a .claude/maestro that is a symlink: no prune, nothing created",
+      ledger.maybe_prune(start, wm / ".claude/maestro/abcd00ee", popen=fake) is False
+      and not (real_m / ".pruned-at").exists() and not calls)
+
+RACE = """
+import sys, time, os
+sys.path.insert(0, sys.argv[1]); import ledger
+from pathlib import Path
+d, log, go = Path(sys.argv[2]), sys.argv[3], float(sys.argv[4])
+while time.time() < go: pass
+pop = lambda argv, **kw: open(log, "a").write("x\\n")
+ledger.maybe_prune({"hook_event_name": "SessionStart", "source": "startup"}, d, popen=pop)
+"""
+race_ok, race_detail = True, []
+for i in range(20):
+    wr, dr, _ = stamp_repo(f"wsRace{i}")
+    log = tmp / f"race{i}.log"; log.write_text("")
+    go = time.time() + 1.0
+    ps = [subprocess.Popen([sys.executable, "-c", RACE, str(PLUGIN), str(dr), str(log), str(go)],
+                           env={k: v for k, v in os.environ.items() if k != "MAESTRO_RETENTION"})
+          for _ in range(2)]
+    for p_ in ps:
+        p_.wait()
+    n = len(log.read_text().splitlines())
+    if n != 1:
+        race_ok = False; race_detail.append((i, n))
+check("two sessions starting together start exactly one prune (20 trials)", race_ok, race_detail)
+
+# --repo is exactly that repo, never its children
+par = new_ws(tmp, "repoParent"); kid = new_ws(par, "kidRepo")
+dpar = session(par, "dead0010", sid="dead0010-0000-0000-0000-000000000000", updated=old)
+dkid = session(kid, "dead0011", sid="dead0011-0000-0000-0000-000000000000", updated=old)
+run_cli("--apply", "--repo", str(par))
+check("--repo sweeps only that repo, not the repos under it", not dpar.exists() and (dkid / "state.json").exists())
 
 print()
 if FAILURES:

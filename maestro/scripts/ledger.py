@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -1644,19 +1645,29 @@ def maybe_prune(payload, d, now=None, popen=subprocess.Popen):
                 or payload.get("source") != "startup" or payload.get("agent_id")):
             return False
         repo = d.parent.parent.parent
+        # The stamp's folder must be real: never create through a link.
+        for part in (repo / ".claude", repo / ".claude" / "maestro"):
+            if part.is_symlink() or not part.is_dir():
+                return False
         stamp = repo / ".claude" / "maestro" / ".pruned-at"
         now = time.time() if now is None else now
+        # Claim the stamp atomically, never through a link; never wait.
+        fd = os.open(stamp, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
         try:
-            if now - stamp.stat().st_mtime < 86400:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 return False
-        except FileNotFoundError:
-            pass
-        # Stamp first, so a second start in the same second sees it.
-        stamp.write_text(str(int(now)))
-        popen([sys.executable, str(Path(__file__).resolve().parent / "retention.py"),
-               "--apply", str(repo)],
-              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-              stderr=subprocess.DEVNULL, start_new_session=True)
+            if st.st_size > 0 and now - st.st_mtime < 86400:
+                return False
+            os.ftruncate(fd, 0)
+            os.write(fd, str(int(now)).encode())
+            popen([sys.executable, str(Path(__file__).resolve().parent / "retention.py"),
+                   "--apply", "--repo", str(repo)],
+                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, start_new_session=True)
+        finally:
+            os.close(fd)
         return True
     except Exception:
         return False

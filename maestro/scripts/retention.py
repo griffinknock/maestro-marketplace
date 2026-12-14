@@ -19,7 +19,7 @@ kept: every judgement is three-way and "unknown" keeps the folder. Standard
 library only; imports proc, never board or ledger. No output and no side
 effects on import.
 
-    retention.py [--apply] ROOT...   report (and with --apply, remove) per repo
+    retention.py [--apply] [--repo PATH]... [ROOT...]   report (and with --apply, remove) per repo
 """
 import json
 import os
@@ -384,28 +384,41 @@ def _mb(n):
 
 def main(argv):
     do_apply = "--apply" in argv
-    roots = [a for a in argv if a != "--apply"]
+    asked, it = [], iter(argv)         # (path, exact)
+    for a in it:
+        if a == "--apply":
+            continue
+        if a == "--repo":              # exactly this repo, never its children
+            asked.append((next(it, None), True))
+        else:
+            asked.append((a, False))
     if not do_apply:
         print("DRY RUN — nothing deleted")
     now = time.time()
     tot_s = tot_t = tot_b = 0
-    for r in roots:
-        root = Path(r).expanduser()
-        if not root.is_dir():
+    todo = []
+    for r, exact in asked:
+        root = Path(r).expanduser() if r else None
+        if root is None or not root.is_dir():
             print(f"{r}: no such folder, skipped", file=sys.stderr)
             continue
-        for repo in repos_under(root):
-            entries = plan(repo, now)
-            if do_apply:
-                got = apply(entries)
-                s, t, b = got["sessions"], got["trimmed"], got["bytes"]
-                print(f"{repo}: removed {s} session(s), trimmed {t} log(s), {_mb(b)}")
-            else:
-                s = sum(1 for e in entries if e["action"] == "delete")
-                t = sum(1 for e in entries if e["action"] == "trim")
-                b = sum(e["bytes"] for e in entries)
-                print(f"{repo}: {s} session(s) to remove, {t} log(s) to trim, {_mb(b)}")
-            tot_s, tot_t, tot_b = tot_s + s, tot_t + t, tot_b + b
+        if exact:
+            if _is_dir(root / ".claude") and _is_dir(root / ".claude" / "maestro"):
+                todo.append(root)
+        else:
+            todo.extend(repos_under(root))
+    for repo in todo:
+        entries = plan(repo, now)
+        if do_apply:
+            got = apply(entries)
+            s, t, b = got["sessions"], got["trimmed"], got["bytes"]
+            print(f"{repo}: removed {s} session(s), trimmed {t} log(s), {_mb(b)}")
+        else:
+            s = sum(1 for e in entries if e["action"] == "delete")
+            t = sum(1 for e in entries if e["action"] == "trim")
+            b = sum(e["bytes"] for e in entries)
+            print(f"{repo}: {s} session(s) to remove, {t} log(s) to trim, {_mb(b)}")
+        tot_s, tot_t, tot_b = tot_s + s, tot_t + t, tot_b + b
     if do_apply:
         print(f"total: removed {tot_s} session(s), trimmed {tot_t} log(s), {_mb(tot_b)}")
     else:
