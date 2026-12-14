@@ -9,6 +9,7 @@ the local network so a phone or iPad can reach it. Read-only apart from the
 music transport.
 """
 import argparse
+import fcntl
 import json
 import math
 import mimetypes
@@ -610,31 +611,106 @@ def _refuse(code, error):
     return code, {"ok": False, "error": error}
 
 
-def resume_target(body_id, roots, now, is_claude, home=None):
-    """May this session folder be resumed, and where? A pure check: (HTTP status,
-    payload). Only a real (non-symlink) `<repo>/.claude/maestro/<8 hex>` of a
-    watched repo, whose ledger is ledger-shaped, whose session id is plain hex,
-    that is not live and whose transcript is still there."""
+def session_folder(body_id, roots):
+    """The session folder `body_id` names, if the board may act on it: an
+    absolute path to a real (not symlinked) `<repo>/.claude/maestro/<session
+    name>` of a watched repo, holding a ledger-shaped state.json. A pure check:
+    ((folder, repo, state), None) when it is, else (None, (HTTP status,
+    payload)). Every route that changes a session folder asks this first."""
     if not isinstance(body_id, str) or not body_id or "\0" in body_id:
-        return _refuse(400, "no session given")
-    d = Path(body_id)
-    if not d.is_absolute() or ".." in d.parts:
-        return _refuse(404, "unknown session")
+        return None, _refuse(400, "no session given")
     try:
+        d = Path(body_id)
+        if not d.is_absolute() or ".." in d.parts:
+            return None, _refuse(404, "unknown session")
         if d.is_symlink() or not d.is_dir():
-            return _refuse(404, "unknown session")
+            return None, _refuse(404, "unknown session")
         repo = d.parent.parent.parent                  # <repo>/.claude/maestro/<id>
         if d.parent.name != "maestro" or d.parent.parent.name != ".claude":
-            return _refuse(403, "that folder is outside the watched roots")
+            return None, _refuse(403, "that folder is outside the watched roots")
         real_repo = repo.resolve()
         watched = {Path(r).resolve() for r in roots}
         if real_repo not in watched or d.resolve() != real_repo / ".claude" / "maestro" / d.name:
-            return _refuse(403, "that folder is outside the watched roots")
+            return None, _refuse(403, "that folder is outside the watched roots")
         if not SESSION_DIR.fullmatch(d.name):
-            return _refuse(404, "unknown session")
+            return None, _refuse(404, "unknown session")
         state = _read_state(d)
         if state is None:
-            return _refuse(404, "unknown session")
+            return None, _refuse(404, "unknown session")
+        return (d, repo, state), None
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError, RecursionError):
+        return None, _refuse(404, "unknown session")
+
+
+def _ledger_lock(d, wait=2.0):
+    """The ledger hook's own lock on this session folder (never through a
+    link), or None if it cannot be had within `wait` seconds."""
+    try:
+        fd = os.open(Path(d) / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                     | getattr(os, "O_CLOEXEC", 0), 0o644)
+    except (OSError, ValueError):
+        return None
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() > end:
+                os.close(fd)
+                return None
+            time.sleep(0.05)
+        except OSError:
+            os.close(fd)
+            return None
+
+
+def dismiss(d):
+    """Clear a session's open question: remove its question.json and mark its
+    ledger as no longer needing you. Only for a folder session_folder()
+    accepted. The ledger is rewritten under the hook's lock and replaced whole
+    (never truncated in place, never through a link), so a hook running at the
+    same moment never reads half of it."""
+    d = Path(d)
+    try:
+        os.unlink(d / "question.json")             # a link is removed, never followed
+    except OSError:
+        pass
+    fd = _ledger_lock(d)
+    if fd is None:
+        return
+    try:
+        s = _read_state(d)
+        if s is None:
+            return
+        s["needs_input"] = False
+        s.pop("alert", None)
+        tmp = d / "state.tmp"
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+                      | getattr(os, "O_CLOEXEC", 0), 0o644)
+        try:
+            data = memoryview(json.dumps(s, default=str).encode())
+            while data:
+                data = data[os.write(out, data):]
+        finally:
+            os.close(out)
+        os.replace(tmp, d / "state.json")
+    except (OSError, ValueError, TypeError):
+        pass
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def resume_target(body_id, roots, now, is_claude, home=None):
+    """May this session folder be resumed, and where? A pure check: (HTTP status,
+    payload). Only a folder session_folder() accepts, whose session id is plain
+    hex, that is not live and whose transcript is still there."""
+    found, refused = session_folder(body_id, roots)
+    if refused:
+        return refused
+    d, repo, state = found
+    try:
         sid = state.get("session_id")
         if d.name == "nosessio" or not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
             return _refuse(400, "that session has no usable session id")
@@ -732,6 +808,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _not_allowed(self):
+        return self._send(405, json.dumps(
+            {"ok": False, "error": "this changes something: send it as a same-origin JSON POST"}),
+            extra={"Allow": "POST"})
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -832,8 +913,11 @@ class Handler(BaseHTTPRequestHandler):
             }))
 
         if u.path == "/api/music":
-            a = q.get("a", [""])[0]
-            return self._send(200, json.dumps(music_do(a) if a else now_playing()))
+            # Reading what is playing is a GET; an action changes something, so
+            # it is a guarded POST, and a GET carrying one does nothing.
+            if "a" in q:
+                return self._not_allowed()
+            return self._send(200, json.dumps(now_playing()))
 
         if u.path == "/api/question":
             sid = q.get("id", [""])[0]
@@ -846,22 +930,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, text if text is not None else "null")
 
         if u.path == "/api/dismiss":
-            sid = q.get("id", [""])[0]
-            d = Path(sid) if sid else state_dir(self.root)
-            for name in ("question.json",):
-                try:
-                    (d / name).unlink()
-                except (OSError, TypeError):
-                    pass
-            try:
-                sf = d / "state.json"
-                s = json.loads(sf.read_text())
-                s["needs_input"] = False
-                s.pop("alert", None)
-                sf.write_text(json.dumps(s, default=str))
-            except (OSError, json.JSONDecodeError, TypeError):
-                pass
-            return self._send(200, '{"ok":true}')
+            return self._not_allowed()             # it changes files: POST only
 
         if u.path == "/api/events":
             d = state_dir(self.root)
@@ -933,6 +1002,20 @@ class Handler(BaseHTTPRequestHandler):
             res = spawn(t["cwd"], None, title=t["name"][:60], slug=f"resume-{t['session'][:8]}",
                         args=["--resume", t["session"]])
             return self._send(200 if res.get("ok") else 500, json.dumps(res, default=str))
+
+        if u.path == "/api/dismiss":
+            found, refused = session_folder(body.get("id") if isinstance(body, dict) else None,
+                                            [*repos(self.root), self.root])
+            if refused:
+                return self._send(refused[0], json.dumps(refused[1]))
+            dismiss(found[0])
+            return self._send(200, json.dumps({"ok": True}))
+
+        if u.path == "/api/music":
+            a = body.get("a") if isinstance(body, dict) else None
+            if not isinstance(a, str) or a not in ACTIONS:
+                return self._send(400, json.dumps({"ok": False, "error": "unknown music action"}))
+            return self._send(200, json.dumps(music_do(a)))
 
         if u.path == "/api/meta":
             d = Path(str(body.get("id") or ""))

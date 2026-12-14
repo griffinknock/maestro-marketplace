@@ -573,7 +573,14 @@ $('#maestro').onclick=()=>{
 /* ── music ──────────────────────────────────────────────────── */
 async function music(action){
   try{
-    const m=await (await fetch('/api/music'+(action?`?a=${action}`:''))).json();
+    // Reading is a GET; an action changes something, so it is a JSON POST,
+    // which the board accepts only from this machine.
+    const r=action
+      ? await fetch('/api/music',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({a:action})})
+      : await fetch('/api/music');
+    if(action&&!r.ok){ toast('Music controls work only on the Mac running the board.',4000); return; }
+    const m=await r.json();
     const bar=$('#music');
     if(!m||!m.available){bar.classList.remove('up');return;}
     bar.classList.add('up');
@@ -633,7 +640,8 @@ $('#askDismiss').onclick=async()=>{
   if(!CURRENT) return;
   $('#ask').classList.remove('up');QUESTION=null;notified=null;
   document.title='Maestro — agent board';
-  try{await fetch('/api/dismiss?id='+encodeURIComponent(CURRENT));}catch(e){}
+  try{await fetch('/api/dismiss',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id:CURRENT})});}catch(e){}
 };
 pollQuestion(); setInterval(pollQuestion,2500);
 

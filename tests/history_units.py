@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -431,7 +432,87 @@ finally:
     srv.shutdown()
     board.spawn = real_spawn
 
+# ── B1: dismissing and the music transport change things, so they are guarded POSTs ──
+DIS = "abab0001-0000-0000-0000-000000000000"
+dis_dir = edit(session(DIS, {}, pid=111, needs=True, transcript=False), alert="question")
+
+
+def snapshot(d):
+    return {f.name: f.read_bytes() for f in sorted(Path(d).iterdir()) if f.is_file() and not f.is_symlink()}
+
+
+def plant_question(d):
+    (Path(d) / "question.json").write_text('{"question": "?"}')
+    return snapshot(d)
+
+
+music_calls = []
+real_music_do, real_now_playing = board.music_do, board.now_playing
+board.music_do = lambda a: (music_calls.append(a), {"ok": True, "available": False})[1]
+board.now_playing = lambda: {"available": False}
+srv = ThreadingHTTPServer(("127.0.0.1", 0), board.Handler)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+
+def status_get(path):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+try:
+    before = plant_question(dis_dir)
+    st, _ = status_get("/api/dismiss?id=" + urllib.parse.quote(str(dis_dir)))
+    check("B1: GET /api/dismiss answers 405 and changes nothing", st == 405 and snapshot(dis_dir) == before, st)
+    st, body = post("/api/dismiss", {"id": str(dis_dir)})
+    s_after = json.loads((dis_dir / "state.json").read_text())
+    check("B1: POST /api/dismiss for a valid session clears its question",
+          st == 200 and body.get("ok") is True and not (dis_dir / "question.json").exists()
+          and s_after.get("needs_input") is False and "alert" not in s_after
+          and s_after.get("session_id") == DIS and "root" in s_after.get("nodes", {}), (st, body, s_after))
+    for what, d, seen in (("a folder outside the watched roots", elsewhere_dir, elsewhere_dir),
+                          ("a folder that is not a session folder", notes_dir, notes_dir),
+                          ("a repo, not a session folder", repo, repo),
+                          ("a symlinked session folder", link_dir, real)):
+        before = plant_question(seen)
+        st, body = post("/api/dismiss", {"id": str(d)})
+        check(f"B1: a POST dismiss naming {what} is refused and changes nothing",
+              st in (400, 403, 404) and body.get("ok") is False and snapshot(seen) == before, (st, body))
+    before = plant_question(dis_dir)
+    for what, payload in (("no id", {}), ("an id that is not a string", {"id": 7}), ("a relative id", {"id": "shop/x"}),
+                          ("a body that is not an object", [str(dis_dir)])):
+        st, body = post("/api/dismiss", payload)
+        check(f"B1: a POST dismiss with {what} is refused and changes nothing",
+              st in (400, 404) and snapshot(dis_dir) == before, (st, body))
+    st, _ = post("/api/dismiss", {"id": str(dis_dir)}, origin="http://evil.example")
+    check("B1: a foreign-origin POST dismiss is refused and changes nothing",
+          st == 403 and snapshot(dis_dir) == before, st)
+    st, _ = post("/api/dismiss", {"id": str(dis_dir)}, ctype="text/plain")
+    check("B1: a form POST dismiss is refused and changes nothing", st == 403 and snapshot(dis_dir) == before, st)
+    st, _ = status_get("/api/music?a=next")
+    check("B1: a GET music action answers 405 and runs nothing", st == 405 and music_calls == [], (st, music_calls))
+    st, body = status_get("/api/music")
+    check("B1: reading what is playing stays a GET", st == 200 and json.loads(body) == {"available": False}, (st, body))
+    st, body = post("/api/music", {"a": "next"})
+    check("B1: POST /api/music runs the action", st == 200 and music_calls == ["next"], (st, body, music_calls))
+    st, _ = post("/api/music", {"a": "next"}, origin="http://evil.example")
+    check("B1: a foreign-origin POST music is refused", st == 403 and music_calls == ["next"], (st, music_calls))
+    st, _ = post("/api/music", {"a": "rm -rf"})
+    check("B1: an unknown music action is refused", st == 400 and music_calls == ["next"], (st, music_calls))
+finally:
+    srv.shutdown()
+    board.music_do, board.now_playing = real_music_do, real_now_playing
+
 html = (REPO / "maestro" / "dashboard" / "index.html").read_text()
+check("B1: the page dismisses with a JSON POST",
+      "fetch('/api/dismiss',{method:'POST',headers:{'Content-Type':'application/json'}" in html)
+check("B1: the page sends a music action as a JSON POST and only reads with a GET",
+      "fetch('/api/music',{method:'POST',headers:{'Content-Type':'application/json'}" in html
+      and "/api/music?" not in html and "/api/music'+" not in html)
+check("B1: the page never puts an id on a dismiss URL", "/api/dismiss?" not in html and "/api/dismiss'+" not in html)
 check("the rail shows each session's one line", "o.line" in html)
 check("the count pill is gone", "railCount" not in html)
 check("the counts line is gone", "running`:o.agents?" not in html and " lanes`" not in html)
