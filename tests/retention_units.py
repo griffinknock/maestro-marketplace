@@ -44,8 +44,10 @@ def new_ws(parent, name):
 def session(ws, name, *, sid, cwd=None, updated, pid=None, root_status="idle", transcript=None, extra_files=()):
     d = ws / ".claude/maestro" / name
     d.mkdir()
-    st = {"session_id": sid, "cwd": cwd or str(ws), "updated": updated,
+    st = {"cwd": cwd or str(ws), "updated": updated,
           "nodes": {"root": {"id": "root", "status": root_status}}}
+    if sid is not None:
+        st["session_id"] = sid
     if pid is not None:
         st["pid"] = pid
     if transcript is not None:
@@ -88,23 +90,31 @@ check("a non-string transcript falls through", retention.transcript_path({"trans
 check("last_update prefers the recorded time", retention.last_update({"updated": 123.0}, tmp) == 123.0)
 
 dead = session(ws, "dead0000", sid="dead", updated=old, extra_files=("reports/r.md", "mock.html"))
-gone = session(ws, "gone0000", sid="gone", updated=old)                       # nothing but Maestro's files
-keep = session(ws, "keep0000", sid="keep", updated=now - 3 * 86400, transcript=make_transcript("keep"))
-trim = session(ws, "trim0000", sid="trim", updated=now - 9 * 86400, transcript=make_transcript("trim"))
-live = session(ws, "live0000", sid="live", updated=old, pid=111)          # months old, process alive
-cur  = session(ws, "curr0000", sid="curr", updated=old); (ws / ".claude/maestro/current").write_text(str(cur))
-bad  = ws / ".claude/maestro/bad00000"; bad.mkdir(); (bad / "state.json").write_text("{not json"); (bad / "events.jsonl").write_text("x")
+gone = session(ws, "a0000001", sid="gone", updated=old)                       # nothing but Maestro's files
+keep = session(ws, "a0000002", sid="keep", updated=now - 3 * 86400, transcript=make_transcript("keep"))
+trim = session(ws, "a0000003", sid="trim", updated=now - 9 * 86400, transcript=make_transcript("trim"))
+live = session(ws, "a0000004", sid="live", updated=old, pid=111)          # months old, process alive
+cur  = session(ws, "a0000005", sid="curr", updated=old); (ws / ".claude/maestro/current").write_text(str(cur))
+bad  = ws / ".claude/maestro/a0000006"; bad.mkdir(); (bad / "state.json").write_text("{not json"); (bad / "events.jsonl").write_text("x")
 outside = tmp / "outside"; outside.mkdir(); (outside / "state.json").write_text("{}")
-(ws / ".claude/maestro/link0000").symlink_to(outside)                       # a session folder that is a symlink
-linkfile = session(ws, "lnkf0000", sid="lnkf", updated=old); (linkfile / "verdict.txt").symlink_to(outside / "state.json")
+(ws / ".claude/maestro/a0000007").symlink_to(outside)                       # a session folder that is a symlink
+linkfile = session(ws, "a0000008", sid="lnkf", updated=old); (linkfile / "verdict.txt").symlink_to(outside / "state.json")
+
+# not Maestro's: a user folder with its own state.json, a hex folder with no ledger shape
+mocks = ws / ".claude/maestro/mocks"; mocks.mkdir()
+(mocks / "state.json").write_text(json.dumps({"nodes": {"root": {}}, "updated": old}))
+(mocks / "meta.json").write_text("{}"); (mocks / "index.html").write_text("<p>")
+shapeless = ws / ".claude/maestro/ab12cd34"; shapeless.mkdir()
+(shapeless / "state.json").write_text('{"hello": 1}'); (shapeless / "events.jsonl").write_text("x")
+nosess = session(ws, "nosessio", sid=None, updated=old)
 
 entries = retention.plan(ws, now, is_claude=alive, home=home)
 by = {e["dir"].name: e for e in entries}
-check("only the dead and the stale-log sessions are planned", set(by) == {"dead0000", "gone0000", "trim0000", "lnkf0000"}, set(by))
+check("only the dead and the stale-log sessions are planned", set(by) == {"dead0000", "a0000001", "a0000003", "a0000008", "nosessio"}, set(by))
 check("a dead session loses Maestro's files", by["dead0000"]["action"] == "delete" and {f.name for f in by["dead0000"]["files"]} == {"state.json", "events.jsonl", "meta.json"})
-check("a resumable one loses only its old log", by["trim0000"]["action"] == "trim" and [f.name for f in by["trim0000"]["files"]] == ["events.jsonl"])
-check("a symlinked file is never listed", all(f.name != "verdict.txt" for f in by["lnkf0000"]["files"]))
-check("bytes is the size of the listed files", by["trim0000"]["bytes"] == len("event\n" * 10), by["trim0000"]["bytes"])
+check("a resumable one loses only its old log", by["a0000003"]["action"] == "trim" and [f.name for f in by["a0000003"]["files"]] == ["events.jsonl"])
+check("a symlinked file is never listed", all(f.name != "verdict.txt" for f in by["a0000008"]["files"]))
+check("bytes is the size of the listed files", by["a0000003"]["bytes"] == len("event\n" * 10), by["a0000003"]["bytes"])
 check("planning deletes nothing", (dead / "state.json").exists())
 
 done = retention.apply(entries)
@@ -118,11 +128,15 @@ check("a corrupt ledger is untouched", (bad / "events.jsonl").exists())
 check("nothing outside is touched", (outside / "state.json").exists())
 check("a folder left empty is removed", not gone.exists())
 check("a folder still holding a link stays, and the link is not followed", (linkfile / "verdict.txt").is_symlink() and not (linkfile / "state.json").exists())
-check("counts what it removed", done["sessions"] == 3 and done["trimmed"] == 1 and done["bytes"] > 0, done)
+check("a user folder with its own state.json is untouched",
+      all((mocks / n).exists() for n in ("state.json", "meta.json", "index.html")))
+check("a hex folder with no ledger shape is untouched", (shapeless / "state.json").exists() and (shapeless / "events.jsonl").exists())
+check("a nosessio ledger is pruned", not nosess.exists())
+check("counts what it removed", done["sessions"] == 4 and done["trimmed"] == 1 and done["bytes"] > 0, done)
 
 # a file swapped for a symlink between plan and apply is not removed
-sw = session(ws, "swap0000", sid="swap", updated=old)
-e2 = [e for e in retention.plan(ws, now, is_claude=alive, home=home) if e["dir"].name == "swap0000"]
+sw = session(ws, "a0000009", sid="swap", updated=old)
+e2 = [e for e in retention.plan(ws, now, is_claude=alive, home=home) if e["dir"].name == "a0000009"]
 (sw / "meta.json").unlink(); (sw / "meta.json").symlink_to(outside / "state.json")
 retention.apply(e2)
 check("a file turned into a link after planning is left alone", (outside / "state.json").exists() and (sw / "meta.json").is_symlink())
@@ -138,6 +152,10 @@ check("a symlinked maestro folder plans nothing", retention.plan(ws3, now, is_cl
 ws4 = new_ws(tmp, "ws4"); d4 = session(ws4, "dead0000", sid="d4", updated=old)
 (ws4 / ".claude/maestro/current").mkdir()
 check("an unreadable current is no current session", len(retention.plan(ws4, now, is_claude=alive, home=home)) == 1)
+
+real2 = tmp / "real2"; real2.mkdir(); ws5 = tmp / "ws5"; (ws5 / ".claude").mkdir(parents=True)
+(ws5 / ".claude/maestro").symlink_to(real2)
+check("repos_under skips a symlinked maestro folder", retention.repos_under(ws5) == [])
 
 # CLI
 parent = tmp / "parent"; parent.mkdir()

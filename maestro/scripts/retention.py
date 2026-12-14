@@ -11,7 +11,8 @@ The rule, for a session folder under <repo>/.claude/maestro/<id>/:
 
 It never deletes what Maestro did not write. Only the ten names in
 MAESTRO_FILES, only as regular files directly inside a session folder, never
-through a symlink; a folder is removed only if that leaves it empty. Anything
+through a symlink; a folder is removed only if that leaves it empty. Only folders named like a
+session id whose state.json has a ledger's shape are considered at all. Anything
 unclear (an unreadable state.json, an unreadable `current`, a failed stat) is
 kept. Standard library only; imports proc, never board or ledger. No output and
 no side effects on import.
@@ -31,6 +32,10 @@ MAESTRO_FILES = ("events.jsonl", "state.json", "meta.json", "question.json",
                  "recheck.json", "caffeinate.pid", ".llm-last", "verdict.txt",
                  ".lock", ".recheck.lock")
 EVENTS_TTL = 7 * 86400
+# A Maestro session folder is named for the first 8 characters of a session id
+# (or "nosessio" when a hook call had none). Anything else under
+# .claude/maestro is the user's own and is never considered.
+SESSION_DIR = re.compile(r"^(?:[0-9a-f]{8}|nosessio)$")
 
 
 def session_live(state, now, is_claude=proc.is_claude):
@@ -100,7 +105,8 @@ def last_update(state, d):
 
 
 def _read_state(d):
-    """state.json parsed to a dict, or None for anything else."""
+    """state.json parsed to a ledger-shaped dict (its "nodes" a dict holding
+    "root"), or None for anything else."""
     f = Path(d) / "state.json"
     if not _is_file(f):
         return None
@@ -108,7 +114,9 @@ def _read_state(d):
         s = json.loads(f.read_text())
     except (OSError, ValueError):
         return None
-    return s if isinstance(s, dict) else None
+    if isinstance(s, dict) and isinstance(s.get("nodes"), dict) and "root" in s["nodes"]:
+        return s
+    return None
 
 
 def _current(maestro):
@@ -142,7 +150,7 @@ def plan(repo, now, is_claude=proc.is_claude, home=None):
         return []
     for name in names:
         d = maestro / name
-        if not _is_dir(d):
+        if not SESSION_DIR.match(name) or not _is_dir(d):
             continue
         state = _read_state(d)
         if state is None:
@@ -206,7 +214,7 @@ def repos_under(root):
     directory that has one; sorted."""
     root = Path(root)
     found = []
-    if os.path.isdir(root / ".claude" / "maestro"):
+    if _is_dir(root / ".claude" / "maestro"):
         found.append(root)
     try:
         kids = sorted(os.listdir(root))
@@ -216,7 +224,7 @@ def repos_under(root):
         c = root / k
         if k.startswith(".") or not _is_dir(c):
             continue
-        if os.path.isdir(c / ".claude" / "maestro"):
+        if _is_dir(c / ".claude" / "maestro"):
             found.append(c)
     return sorted(found)
 
