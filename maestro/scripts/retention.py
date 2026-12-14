@@ -22,6 +22,7 @@ effects on import.
     retention.py [--apply] [--repo PATH]... [ROOT...]   report (and with --apply, remove) per repo
 """
 import json
+import math
 import os
 import re
 import stat
@@ -213,6 +214,22 @@ def last_update(state, d):
         return float("inf")
 
 
+def _updated_in_doubt(state):
+    """True when the ledger has an `updated` key that is not a finite real
+    number (a bool, a string, NaN, an infinity, an integer too large for a
+    float, a list...). That is doubt, never age: the folder is kept. Only a
+    ledger with no `updated` key at all may age by its file's mtime."""
+    if "updated" not in state:
+        return False
+    u = state["updated"]
+    if not isinstance(u, (int, float)) or isinstance(u, bool):
+        return True
+    try:
+        return not math.isfinite(float(u))
+    except (OverflowError, ValueError):
+        return True
+
+
 def _read_state(d):
     """state.json parsed to a ledger-shaped dict (its "nodes" a dict holding
     "root"), or None for anything else."""
@@ -275,7 +292,7 @@ def plan(repo, now, is_claude=None, home=None):
         if not SESSION_DIR.fullmatch(name) or not _is_dir(d):
             continue
         state = _read_state(d)
-        if state is None:
+        if state is None or _updated_in_doubt(state):
             continue
         try:
             if cur is not None and d.resolve() == cur:

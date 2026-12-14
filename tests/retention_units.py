@@ -114,6 +114,7 @@ except Exception as e:
 check("last_update falls back to the mtime for a number it cannot convert",
       got == (hugedir / "state.json").stat().st_mtime, got)
 hugeled = session(ws, "a000000f", sid="huge", updated=10**400)               # an unusable number
+os.utime(hugeled / "state.json", (old, old))                                  # and an old file: still doubt
 
 dead = session(ws, "dead0000", sid="dead", updated=old, extra_files=("reports/r.md", "mock.html"))
 gone = session(ws, "a0000001", sid="gone", updated=old)                       # nothing but Maestro's files
@@ -168,6 +169,31 @@ e2 = [e for e in retention.plan(ws, now, is_claude=alive, home=home) if e["dir"]
 (sw / "meta.json").unlink(); (sw / "meta.json").symlink_to(outside / "state.json")
 retention.apply(e2)
 check("a file turned into a link after planning is left alone", (outside / "state.json").exists() and (sw / "meta.json").is_symlink())
+
+# An `updated` that is present but unusable is doubt: never a delete or a trim,
+# whatever the file's age. Only a ledger with no `updated` key falls back to the mtime.
+dws = new_ws(tmp, "doubt")
+long_ago = now - 400 * 86400
+(home / ".claude/projects").mkdir(parents=True, exist_ok=True)
+for i, (label, bad) in enumerate((("huge", 10**400), ("nan", float("nan")), ("string", "yesterday"),
+                                  ("bool", True), ("list", [1]), ("inf", float("inf")))):
+    d = session(dws, f"b00000{i:02x}", sid=f"doubt{label}", updated=bad)             # no transcript
+    os.utime(d / "state.json", (long_ago, long_ago))
+    t = make_transcript(f"doubtr{label}")
+    d2 = session(dws, f"c00000{i:02x}", sid=f"doubtr{label}", updated=bad, transcript=t)  # resumable
+    os.utime(d2 / "state.json", (long_ago, long_ago))
+    os.utime(d2 / "events.jsonl", (long_ago, long_ago))
+try:
+    planned = {e["dir"].name for e in retention.plan(dws, now, is_claude=alive, home=home)}
+except Exception as e:
+    planned = f"raised {type(e).__name__}"
+check("an unusable `updated` is doubt: nothing planned, old file or not", planned == set(), planned)
+nokey = session(dws, "d0000001", sid="nokey", updated=0)
+st = json.loads((nokey / "state.json").read_text()); del st["updated"]
+(nokey / "state.json").write_text(json.dumps(st))
+os.utime(nokey / "state.json", (long_ago, long_ago))
+planned = {e["dir"].name: e["action"] for e in retention.plan(dws, now, is_claude=alive, home=home)}
+check("a ledger with no `updated` key still ages by its file", planned == {"d0000001": "delete"}, planned)
 
 # a symlinked .claude/maestro is never entered (ledger-shaped, hex-named, so only the symlink check stops it)
 ws3 = tmp / "ws3"; (ws3 / ".claude").mkdir(parents=True)
