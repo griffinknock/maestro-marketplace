@@ -954,12 +954,12 @@ def stale_flag_case():
     check("no claude ancestor gives None", proc.claude_pid(8, parent_of=chain.get) is None)
 
     now = time.time()
-    live = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
+    live = {"session_id": "s", "nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
     check("a live claude pid is live", board.session_live(live, now, is_claude=lambda p: True))
     check("a dead or reused pid is not", not board.session_live(live, now, is_claude=lambda p: False))
     check("an ended session is not", not board.session_live(
         {**live, "nodes": {"root": {"id": "root", "status": "done"}}}, now, is_claude=lambda p: True))
-    old = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now - 90000}
+    old = {"session_id": "s", "nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now - 90000}
     check("an old ledger with no pid is not", not board.session_live(old, now))
     check("a recent ledger with no pid is", board.session_live({**old, "updated": now - 60}, now))
 
@@ -977,7 +977,7 @@ def stale_flag_case():
     # A process that died with a question open and no SessionEnd.
     qd = Path(tempfile.mkdtemp())
     (qd / "question.json").write_text('{"question": "?"}')
-    st = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
+    st = {"session_id": "s", "nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
     dead = board.served_state(st, now, is_claude=lambda p: False)
     check("a dead session is served without needs_input", dead["needs_input"] is False and dead["liveSession"] is False, dead)
     check("serving does not mutate the state", st["needs_input"] is True and "liveSession" not in st)

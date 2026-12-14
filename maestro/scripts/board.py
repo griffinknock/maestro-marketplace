@@ -24,6 +24,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import proc
+from retention import session_live  # noqa: F401  (board.session_live stays a name)
 
 # ── music ───────────────────────────────────────────────────────────────
 # AppleScript against whichever player is actually running. Silently absent on
@@ -192,23 +193,6 @@ def meta_of(d):
         return m if isinstance(m, dict) else {}
     except (OSError, json.JSONDecodeError):
         return {}
-
-
-def session_live(state, now, is_claude=proc.is_claude):
-    """Is this session still running? An ended session is not; one with a
-    recorded pid is live while that pid is still a claude process; an older
-    ledger with no pid counts as live for a day after its last event. A
-    hand-edited pid that is not an integer is not live."""
-    root = (state.get("nodes") or {}).get("root")
-    if isinstance(root, dict) and root.get("status") == "done":
-        return False
-    pid = state.get("pid")
-    if pid is not None:
-        if not isinstance(pid, int) or isinstance(pid, bool):
-            return False
-        return bool(is_claude(pid))
-    updated = state.get("updated")
-    return isinstance(updated, (int, float)) and now - updated <= 86400
 
 
 def served_state(state, now, is_claude=proc.is_claude):
