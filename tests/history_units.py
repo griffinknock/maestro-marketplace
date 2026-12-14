@@ -18,7 +18,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from replay import PLUGIN
+from replay import PLUGIN, REPO
 
 sys.path.insert(0, str(PLUGIN))
 import board
@@ -427,6 +427,15 @@ try:
 finally:
     srv.shutdown()
     board.spawn = real_spawn
+
+html = (REPO / "maestro" / "dashboard" / "index.html").read_text()
+check("the rail shows each session's one line", "o.line" in html)
+check("the count pill is gone", "railCount" not in html)
+check("the counts line is gone", "running`:o.agents?" not in html and " lanes`" not in html)
+check("an empty rail says so", "Nothing running." in html)
+check("history is fetched", "/api/history" in html and "historyCount" in html)
+check("resume posts JSON", "/api/resume" in html and html.count("'Content-Type':'application/json'") >= 3)
+check("the page never asks for state without an id", "fetch('/api/state')" not in html)
 
 print()
 if FAILURES:

@@ -276,6 +276,16 @@
   #newOrc{width:calc(100% - 16px);margin:0 8px 8px;padding:9px;border-style:dashed;
     font-weight:600}
   #newOrc:hover{border-color:var(--emerald);color:var(--emerald)}
+  #histBtn{width:calc(100% - 16px);margin:0 8px 8px;padding:8px;font-weight:600}
+  main.hist>.col{display:none}
+  #histView{grid-column:1/-1}
+  .hrow{display:flex;align-items:center;gap:10px;border:1px solid var(--line);
+    border-radius:9px;background:var(--panel);padding:8px 10px;margin-bottom:7px;cursor:pointer}
+  .hrow:hover{box-shadow:0 1px 5px rgba(0,0,0,.08)}
+  .hrow .hi{flex:1;min-width:0}
+  .hrow .hn{font-weight:650;font-size:13px}
+  .hrow .hs{color:var(--ink3);font-size:11px;font-family:var(--mono);margin-top:2px}
+  .hrow .hl{color:var(--ink2);font-size:12px;margin-top:4px}
   .railEmpty{padding:18px 10px;color:var(--ink3);font-size:12px;line-height:1.5}
 
   /* ── spawn modal ────────────────────────────────────────── */
@@ -375,12 +385,13 @@
 
 <div class="shell">
 <nav id="rail">
-  <div class="rhead"><h2>Orchestrations</h2><span class="spacer"></span>
-    <span class="pill" id="railCount"></span></div>
+  <div class="rhead"><h2>Orchestrations</h2></div>
   <div id="railList"></div>
+  <button id="histBtn" style="display:none"></button>
   <button id="newOrc">+ New orchestration</button>
 </nav>
 <main>
+  <div id="histView" style="display:none"></div>
   <div class="col">
     <section>
       <div class="head"><h2>Lanes</h2><span class="cover" id="laneCover"></span></div>
@@ -854,19 +865,24 @@ loadNet();
 /* ── the rail: one item per orchestration, your name and colour ─── */
 const COLORS=['blue','emerald','amber','violet','red','zinc'];
 
+let PICKED=null, HISTN=0;   // PICKED: a session opened from History stays selected off the rail
 async function loadRail(){
   let d;
   try{ d = await (await fetch('/api/orchestrations')).json(); }catch(e){ return; }
-  ORCS = d.orchestrations||[]; REPOS = d.repos||[];
+  ORCS = d.orchestrations||[]; REPOS = d.repos||[]; HISTN = d.historyCount||0;
   const list=$('#railList'); list.innerHTML='';
-  $('#railCount').textContent = ORCS.length || '';
+  const hb=$('#histBtn'); hb.textContent=`History (${HISTN})`; hb.style.display=HISTN?'':'none';
+  if(!HISTN && $('main').classList.contains('hist')) showHist(false);
   if(!ORCS.length){
-    list.innerHTML='<div class="railEmpty">Nothing running yet.<br><br>'+
-      'Start one below, or run <code>claude</code> in any repo under your '+
-      'watched roots and it appears here.</div>';
+    list.innerHTML='<div class="railEmpty">Nothing running.'+
+      (HISTN?'<br><a href="#" id="seeHist">See history</a>':'')+'</div>';
+    const a=$('#seeHist'); if(a) a.onclick=e=>{e.preventDefault();showHist(true);};
   }
-  // Auto-select the one that needs you, else the busiest, else the first.
-  if(!CURRENT || !ORCS.some(o=>o.id===CURRENT)) CURRENT = ORCS.length?ORCS[0].id:null;
+  // Keep the chosen session; else first on the rail (the API sorts needs-you first).
+  const prev=CURRENT;
+  if(CURRENT && CURRENT!==PICKED && !ORCS.some(o=>o.id===CURRENT)) CURRENT=null;
+  if(!CURRENT && ORCS.length) CURRENT=ORCS[0].id;
+  if(CURRENT!==prev) showCurrent();
   ORCS.forEach(o=>{
     const b=document.createElement('button');
     b.className=`orc c-${o.color}`+(o.id===CURRENT?' sel':'');
@@ -875,8 +891,7 @@ async function loadRail(){
       `<div class="n"><i class="dot ${st}"></i>${esc(o.name)}`+
       (o.needsInput?'<span class="ask">✋</span>':'')+`</div>`+
       `<div class="r">${esc(o.repoName)}</div>`+
-      `<div class="s">${o.live?`${o.live} running`:o.agents?`${o.done} done`:'idle'}`+
-      (o.lanes>1?` · ${o.lanes} lanes`:'')+(o.depth?` · d${o.depth}`:'')+`</div>`;
+      (o.line?`<div class="s">${esc(o.line)}</div>`:'');
     b.onclick=()=>select(o.id);
     b.ondblclick=e=>{ e.preventDefault(); renameOrc(o); };
     b.title='Double-click to rename';
@@ -900,11 +915,53 @@ async function renameOrc(o){
   loadRail();
 }
 
-function select(id){
-  if(CURRENT===id) return;
-  CURRENT=id; loadRail(); connect(); pollQuestion();
-  fetch('/api/state?id='+encodeURIComponent(id)).then(r=>r.json()).then(s=>render(s,true));
+// Point the stream and the page at CURRENT; with none, show the empty state.
+function showCurrent(){
+  connect(); pollQuestion();
+  if(!CURRENT){ render({empty:true}); return; }
+  const id=CURRENT;
+  fetch('/api/state?id='+encodeURIComponent(id)).then(r=>r.json())
+    .then(s=>{ if(CURRENT===id) render(s,true); });
 }
+function select(id,fromHistory){
+  showHist(false);
+  PICKED=fromHistory?id:null;
+  if(CURRENT===id) return;
+  CURRENT=id; loadRail(); showCurrent();
+}
+
+/* ── History: ended sessions that can still be resumed ───────── */
+function showHist(on){
+  $('main').classList.toggle('hist',on);
+  $('#histView').style.display=on?'block':'none';
+  if(on) loadHist();
+}
+async function loadHist(){
+  let rows;
+  try{ rows=(await (await fetch('/api/history')).json()).history||[]; }catch(e){ return; }
+  const v=$('#histView'); v.innerHTML='';
+  rows.forEach(h=>{
+    const r=document.createElement('div'); r.className='hrow';
+    r.innerHTML=`<div class="hi"><div class="hn">${esc(h.name)}</div>`+
+      `<div class="hs">${esc(h.repoName)} · ended ${ago(h.endedAt)} ago</div>`+
+      (h.line?`<div class="hl">${esc(h.line)}</div>`:'')+`</div>`;
+    const b=document.createElement('button'); b.textContent='Resume';
+    b.onclick=async e=>{
+      e.stopPropagation(); b.disabled=true;
+      try{
+        const x=await fetch('/api/resume',{method:'POST',
+          headers:{'Content-Type':'application/json'},body:JSON.stringify({id:h.id})});
+        const d=await x.json().catch(()=>({}));
+        if(x.ok&&d.ok) toast('Resuming in a new terminal tab');
+        else{ toast(esc(d.error||'resume failed')); b.disabled=false; }
+      }catch(err){ toast('resume failed'); b.disabled=false; }
+    };
+    r.append(b);
+    r.onclick=()=>select(h.id,true);
+    v.append(r);
+  });
+}
+$('#histBtn').onclick=()=>showHist(!$('main').classList.contains('hist'));
 
 /* ── spawning a new orchestration ───────────────────────────────── */
 let SPAWN_COLOR='blue';
@@ -946,18 +1003,16 @@ $('#spPrompt')&&$('#spPrompt').addEventListener('keydown',e=>{
   if((e.metaKey||e.ctrlKey)&&e.key==='Enter') $('#spGo').click();
 });
 
-loadRail(); setInterval(loadRail, 3000);
+render({empty:true}); loadRail(); setInterval(loadRail, 3000);
 
 /* ── live feed ──────────────────────────────────────────────── */
 function connect(){
-  if(ES){ try{ES.close();}catch(e){} }
-  const q = CURRENT ? '?id='+encodeURIComponent(CURRENT) : '';
-  ES = new EventSource('/api/stream'+q);
+  if(ES){ try{ES.close();}catch(e){} ES=null; }
+  if(!CURRENT) return;
+  ES = new EventSource('/api/stream?id='+encodeURIComponent(CURRENT));
   ES.onmessage=e=>{try{render(JSON.parse(e.data));}catch(err){}};
   ES.onerror=()=>{try{ES.close();}catch(e){} setTimeout(connect,2500);};
 }
-fetch('/api/state').then(r=>r.json()).then(render).catch(()=>render({empty:true}));
-connect();
 setInterval(()=>{if(STATE&&!STATE.empty)render(STATE);},5000);
 </script>
 </body>
