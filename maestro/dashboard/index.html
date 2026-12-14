@@ -282,7 +282,7 @@
   .hrow{display:flex;align-items:center;gap:10px;border:1px solid var(--line);
     border-radius:9px;background:var(--panel);padding:8px 10px;margin-bottom:7px;cursor:pointer}
   .hrow:hover{box-shadow:0 1px 5px rgba(0,0,0,.08)}
-  .hrow .hi{flex:1;min-width:0}
+  .hrow .hi{flex:1;min-width:0;text-align:left;border:0;background:none;padding:0;color:inherit;font:inherit;cursor:pointer}
   .hrow .hn{font-weight:650;font-size:13px}
   .hrow .hs{color:var(--ink3);font-size:11px;font-family:var(--mono);margin-top:2px}
   .hrow .hl{color:var(--ink2);font-size:12px;margin-top:4px}
@@ -534,8 +534,8 @@ $('#collapseSeg').onclick=e=>{
 };
 
 /* ── helpers ────────────────────────────────────────────────── */
-function toast(m){const t=$('#toast');t.textContent=m;t.classList.add('show');
-  clearTimeout(t._x);t._x=setTimeout(()=>t.classList.remove('show'),1500);}
+function toast(m,ms){const t=$('#toast');t.textContent=m;t.classList.add('show');
+  clearTimeout(t._x);t._x=setTimeout(()=>t.classList.remove('show'),ms||1500);}
 function copy(text,btn){navigator.clipboard.writeText(text).then(()=>{
   if(btn){const o=btn.textContent;btn.textContent='copied';btn.classList.add('ok');
     setTimeout(()=>{btn.textContent=o;btn.classList.remove('ok');},1200);}
@@ -590,8 +590,11 @@ music(); setInterval(()=>music(),6000);
 /* ── question takeover ──────────────────────────────────────── */
 let notified=null;
 async function pollQuestion(){
-  try{const q=await (await fetch('/api/question')).json(); QUESTION=q&&q.question?q:null;}
-  catch(e){QUESTION=null;}
+  QUESTION=null;
+  if(CURRENT){
+    try{const q=await (await fetch('/api/question?id='+encodeURIComponent(CURRENT))).json(); QUESTION=q&&q.question?q:null;}
+    catch(e){QUESTION=null;}
+  }
   const box=$('#ask');
   if(!QUESTION){box.classList.remove('up');notified=null;
     if(document.title!=='Maestro — agent board')document.title='Maestro — agent board';return;}
@@ -625,9 +628,10 @@ async function pollQuestion(){
   }
 }
 $('#askDismiss').onclick=async()=>{
+  if(!CURRENT) return;
   $('#ask').classList.remove('up');QUESTION=null;notified=null;
   document.title='Maestro — agent board';
-  try{await fetch('/api/dismiss'+(CURRENT?'?id='+encodeURIComponent(CURRENT):''));}catch(e){}
+  try{await fetch('/api/dismiss?id='+encodeURIComponent(CURRENT));}catch(e){}
 };
 pollQuestion(); setInterval(pollQuestion,2500);
 
@@ -719,7 +723,15 @@ function render(s,force){
   STATE=s;
   if(!s||s.empty){
     $('#tree').innerHTML='<div class="empty">No session yet. Start Claude Code in this project and the tree appears here.</div>';
-    $('#sub').textContent=(s&&s.root)||'no session';setMood('idle',0);return;
+    $('#sub').textContent=(s&&s.root)||'no session';setMood('idle',0);
+    $('#census').textContent='';
+    $('#lanes').innerHTML='<div class="empty">no lanes open</div>'; $('#laneCover').textContent='';
+    $('#worktrees').innerHTML='<div class="empty">no worktrees yet</div>'; $('#wtCover').textContent='';
+    $('#graph').innerHTML='<div class="empty">the graph draws itself once agents start</div>'; $('#graphCover').textContent='';
+    MERMAID_SRC='';
+    $('#shots').innerHTML=''; $('#shotsEmpty').style.display=''; $('#shotCount').textContent='';
+    $('#commands').innerHTML='';
+    return;
   }
   const nodes=s.nodes||{},all=Object.values(nodes).filter(n=>n.id!=='root');
   const live=all.filter(n=>n.status==='running'||n.status==='spawning');
@@ -731,7 +743,10 @@ function render(s,force){
         :live.length?'conducting':'idle', live.length);
 
   const spent=Object.values(nodes).reduce((a,n)=>a+(n.tokens||0),0);
-  $('#sub').textContent =
+  const rootN=(s.nodes||{}).root;
+  if(s.liveSession===false) $('#sub').textContent =
+    `${curName()||(s.root||'').split('/').pop()} · ended ${hAge((rootN&&rootN.ended)||s.updated)}`;
+  else $('#sub').textContent =
     `${(s.root||'').split('/').pop()} · ${all.length} agents: ${live.length} running, `+
     `${done} done, ${failed} failed · depth ${deep}/5`+
     (spent?` · ⛁ ${fmtTok(spent)} spent`:'');
@@ -865,14 +880,14 @@ loadNet();
 /* ── the rail: one item per orchestration, your name and colour ─── */
 const COLORS=['blue','emerald','amber','violet','red','zinc'];
 
-let PICKED=null, HISTN=0;   // PICKED: a session opened from History stays selected off the rail
+let PICKED=null, PICKNAME='', HISTN=0;   // PICKED: a session opened from History stays selected off the rail
 async function loadRail(){
   let d;
   try{ d = await (await fetch('/api/orchestrations')).json(); }catch(e){ return; }
   ORCS = d.orchestrations||[]; REPOS = d.repos||[]; HISTN = d.historyCount||0;
   const list=$('#railList'); list.innerHTML='';
   const hb=$('#histBtn'); hb.textContent=`History (${HISTN})`; hb.style.display=HISTN?'':'none';
-  if(!HISTN && $('main').classList.contains('hist')) showHist(false);
+  if($('main').classList.contains('hist')){ if(!HISTN) showHist(false); else loadHist(); }
   if(!ORCS.length){
     list.innerHTML='<div class="railEmpty">Nothing running.'+
       (HISTN?'<br><a href="#" id="seeHist">See history</a>':'')+'</div>';
@@ -890,7 +905,7 @@ async function loadRail(){
     b.innerHTML=
       `<div class="n"><i class="dot ${st}"></i>${esc(o.name)}`+
       (o.needsInput?'<span class="ask">✋</span>':'')+`</div>`+
-      `<div class="r">${esc(o.repoName)}</div>`+
+      (o.repoName!==o.name?`<div class="r">${esc(o.repoName)}</div>`:'')+
       (o.line?`<div class="s">${esc(o.line)}</div>`:'');
     b.onclick=()=>select(o.id);
     b.ondblclick=e=>{ e.preventDefault(); renameOrc(o); };
@@ -920,12 +935,18 @@ function showCurrent(){
   connect(); pollQuestion();
   if(!CURRENT){ render({empty:true}); return; }
   const id=CURRENT;
-  fetch('/api/state?id='+encodeURIComponent(id)).then(r=>r.json())
-    .then(s=>{ if(CURRENT===id) render(s,true); });
+  fetch('/api/state?id='+encodeURIComponent(id))
+    .then(r=>{ if(!r.ok) throw 0; return r.json(); })
+    .then(s=>{ if(CURRENT===id) render(s,true); })
+    .catch(()=>{ if(CURRENT===id) render({empty:true}); });
 }
-function select(id,fromHistory){
+function curName(){ const o=ORCS.find(x=>x.id===CURRENT); return o?o.name:(CURRENT===PICKED?PICKNAME:''); }
+// Whole units, for History: minutes under an hour, hours under 48, else days.
+function hAge(t){ if(!t) return ''; const m=Math.max(0,Math.round((Date.now()/1000-t)/60));
+  return m<60?`${m} min ago`:m<2880?`${Math.round(m/60)} h ago`:`${Math.round(m/1440)} days ago`; }
+function select(id,fromHistory,name){
   showHist(false);
-  PICKED=fromHistory?id:null;
+  PICKED=fromHistory?id:null; PICKNAME=fromHistory?(name||''):'';
   if(CURRENT===id) return;
   CURRENT=id; loadRail(); showCurrent();
 }
@@ -937,27 +958,33 @@ function showHist(on){
   if(on) loadHist();
 }
 async function loadHist(){
-  let rows;
-  try{ rows=(await (await fetch('/api/history')).json()).history||[]; }catch(e){ return; }
-  const v=$('#histView'); v.innerHTML='';
+  const v=$('#histView'); let rows;
+  try{
+    const x=await fetch('/api/history'); if(!x.ok) throw 0;
+    rows=(await x.json()).history||[];
+  }catch(e){ v.innerHTML=`<div class="railEmpty">Couldn't load history.</div>`; return; }
+  v.innerHTML='';
+  if(!rows.length) v.innerHTML='<div class="railEmpty">No sessions to resume.</div>';
   rows.forEach(h=>{
     const r=document.createElement('div'); r.className='hrow';
-    r.innerHTML=`<div class="hi"><div class="hn">${esc(h.name)}</div>`+
-      `<div class="hs">${esc(h.repoName)} · ended ${ago(h.endedAt)} ago</div>`+
-      (h.line?`<div class="hl">${esc(h.line)}</div>`:'')+`</div>`;
+    const m=document.createElement('button'); m.className='hi';
+    m.innerHTML=`<div class="hn">${esc(h.name)}</div>`+
+      `<div class="hs">${h.repoName!==h.name?esc(h.repoName)+' · ':''}ended ${hAge(h.endedAt)}</div>`+
+      (h.line?`<div class="hl">${esc(h.line)}</div>`:'');
+    m.onclick=()=>select(h.id,true,h.name);
     const b=document.createElement('button'); b.textContent='Resume';
+    b.setAttribute('aria-label','Resume '+h.name);
     b.onclick=async e=>{
       e.stopPropagation(); b.disabled=true;
       try{
         const x=await fetch('/api/resume',{method:'POST',
           headers:{'Content-Type':'application/json'},body:JSON.stringify({id:h.id})});
         const d=await x.json().catch(()=>({}));
-        if(x.ok&&d.ok) toast('Resuming in a new terminal tab');
-        else{ toast(esc(d.error||'resume failed')); b.disabled=false; }
-      }catch(err){ toast('resume failed'); b.disabled=false; }
+        if(x.ok&&d.ok){ toast('Resuming in a new terminal tab'); loadHist(); }
+        else{ toast(d.error||'resume failed',4000); b.disabled=false; }
+      }catch(err){ toast('resume failed',4000); b.disabled=false; }
     };
-    r.append(b);
-    r.onclick=()=>select(h.id,true);
+    r.append(m,b);
     v.append(r);
   });
 }

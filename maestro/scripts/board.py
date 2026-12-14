@@ -275,9 +275,6 @@ def one_line(state, meta, d, alive):
     """One line saying what a session is working on, at most 120 characters."""
     def cap(t):
         return t if len(t) <= 120 else t[:119] + "\u2026"
-    name = meta.get("name") if isinstance(meta, dict) else None
-    if isinstance(name, str) and name.strip():
-        return cap(name.strip())
     agents = [n for n in _agents(state) if _desc(n)]
     latest = _desc(agents[-1]) if agents else ""
     if alive:

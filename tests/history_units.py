@@ -186,7 +186,10 @@ check("a session with no transcript is not in history", all(x["session"] != DEAD
 check("a meta name that is not a string is ignored", board.one_line(
     {"nodes": {"a": {"id": "a", "status": "running", "started": 1, "description": "job"}}},
     {"name": float("nan")}, liveA, True) == "job")
-check("your own name wins", board.one_line({"nodes": {}}, {"name": "Checkout"}, liveA, True) == "Checkout")
+check("a custom name is the title, never the line", board.one_line(
+    {"nodes": {"a": {"id": "a", "status": "running", "started": 1, "description": "job"}}},
+    {"name": "Checkout"}, liveA, True) == "job"
+    and board.one_line({"nodes": {}}, {"name": "Checkout"}, liveA, True) == "no agents dispatched")
 check("nothing dispatched says so", board.one_line({"nodes": {"root": {}}}, {}, liveB, True) == "no agents dispatched")
 many = {"nodes": {f"a{i}": {"id": f"a{i}", "status": "running", "started": i, "description": f"job {i}"} for i in range(5)}}
 check("more than two running are counted, not listed", board.one_line(many, {}, liveA, True) == "job 0, job 1 +3 more")
@@ -436,6 +439,13 @@ check("an empty rail says so", "Nothing running." in html)
 check("history is fetched", "/api/history" in html and "historyCount" in html)
 check("resume posts JSON", "/api/resume" in html and html.count("'Content-Type':'application/json'") >= 3)
 check("the page never asks for state without an id", "fetch('/api/state')" not in html)
+check("the page never asks about a question without an id",
+      "fetch('/api/question')" not in html and "'/api/dismiss'+(CURRENT?" not in html
+      and "fetch('/api/dismiss')" not in html)
+check("a toast never gets escaped text", "toast(esc(" not in html)
+check("an empty history says so", "No sessions to resume." in html and "Couldn't load history." in html)
+check("history rows are buttons with a name", "'aria-label','Resume '+h.name" in html and "m=document.createElement('button')" in html
+      and "r.onclick" not in html)
 
 print()
 if FAILURES:
