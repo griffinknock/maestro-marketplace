@@ -297,6 +297,18 @@ def one_line(state, meta, d, alive):
     return "no agents dispatched"
 
 
+def _finite(v):
+    """v as a finite float, or None for anything else (a bool, a string, NaN,
+    an infinity, an integer too large for a float)."""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def _row(repo, d, s, alive, now):
     """One rail item for a session already read and judged live or not. A
     session that is not live shows no running agents and never asks for you."""
@@ -304,14 +316,14 @@ def _row(repo, d, s, alive, now):
     running = [n for n in nodes if n.get("status") in ("running", "spawning")] if alive else []
     m = meta_of(d)
     q = (d / "question.json").is_file()
-    updated = s.get("updated")
-    if not isinstance(updated, (int, float)) or isinstance(updated, bool) or not updated:
+    updated = _finite(s.get("updated"))
+    if not updated:
         updated = (d / "state.json").stat().st_mtime      # the rail sorts on it
     depth = [n.get("depth", 0) for n in running]
     return {
         "id": str(d), "repo": str(repo), "repoName": repo.name,
         "session": s.get("session_id"),
-        "name": m.get("name") or repo.name,
+        "name": m["name"].strip() if isinstance(m.get("name"), str) and m["name"].strip() else repo.name,
         "color": m.get("color") or "blue",
         "createdAt": m.get("createdAt"),
         "agents": len(nodes), "live": len(running),
@@ -360,18 +372,14 @@ def _scan(extra=None, now=None, home=None, want_history=True):
                 elif want_history and isinstance(sid, str) and sid and resumable(s, home):
                     row = _row(repo, d, s, False, now)
                     root = (s.get("nodes") or {}).get("root")
-                    e = root.get("ended") if isinstance(root, dict) else None
-                    if not isinstance(e, (int, float)) or isinstance(e, bool):
-                        e = last_update(s, d)
-                    if not math.isfinite(e):
-                        e = last_update(s, d)
-                        if not math.isfinite(e):
-                            e = 0
+                    e = _finite(root.get("ended") if isinstance(root, dict) else None)
+                    if e is None:
+                        e = _finite(last_update(s, d)) or 0
                     ended.append({
                         "id": str(d), "session": s.get("session_id"),
                         "name": row["name"], "repo": str(repo), "repoName": repo.name,
                         "endedAt": e, "line": row["line"]})
-            except (OSError, ValueError, AttributeError, TypeError, RecursionError):
+            except (OSError, ValueError, AttributeError, TypeError, ArithmeticError, RecursionError):
                 continue            # a hand-edited ledger must not empty the rail
     live.sort(key=lambda r: (not r["needsInput"], -(r["updated"] or 0)))
     ended.sort(key=lambda r: -r["endedAt"])

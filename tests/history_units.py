@@ -47,6 +47,10 @@ LINKED = "4444dd01-0000-0000-0000-000000000000"      # session folder that is a 
 NOTES_SID = "5555ee01-0000-0000-0000-000000000000"
 ARCHIVE_SID = "5555ee02-0000-0000-0000-000000000000"
 NEWLINE = "6666ff01-0000-0000-0000-000000000000"
+HUGE_END = "8888aa01-0000-0000-0000-000000000000"    # ended, root `ended` a 400-digit integer
+HUGE_UPD = "8888aa02-0000-0000-0000-000000000000"    # live, `updated` a 400-digit integer
+NAN_UPD = "8888aa03-0000-0000-0000-000000000000"     # live, `updated` NaN
+META_NAN = "8888aa04-0000-0000-0000-000000000000"    # ended, meta.json name NaN
 NOSID = "7777aa01-0000-0000-0000-000000000000"
 
 now = time.time()
@@ -100,6 +104,15 @@ ended = session(ENDED, {"e1": agent("e1", "done", "something else", 1)},
 for sid, bad, off in ((NAN1, float("nan"), 200), (NAN2, float("inf"), 210), (NAN3, float("-inf"), 220)):
     session(sid, {"n": agent("n", "done", "n", 1)}, pid=222, root_status="done",
             updated=now - off, ended=bad)
+# numbers a browser cannot read, or a float cannot hold
+session(HUGE_END, {"h": agent("h", "done", "h", 1)}, pid=222, root_status="done",
+        updated=now - 300, ended=10**400)
+session(HUGE_UPD, {"h": agent("h", "running", "huge job", 1)}, pid=111, updated=10**400, transcript=False)
+# no pid: liveness does arithmetic on `updated`, which overflows; that ledger is skipped
+session("8888aa05-0000-0000-0000-000000000000", {}, updated=10**400, transcript=False)
+session(NAN_UPD, {"h": agent("h", "running", "nan job", 1)}, pid=111, updated=float("nan"), transcript=False)
+d = session(META_NAN, {"h": agent("h", "done", "meta job", 1)}, pid=222, updated=now - 310)
+(d / "meta.json").write_text('{"name": NaN}')
 # a malformed ledger that is ended and resumable, and one that is live
 for sid, pid, tr in ((BADEND, 222, True), (BADLIVE, 111, False)):
     d = session(sid, {}, pid=pid, transcript=tr)
@@ -141,20 +154,24 @@ board.proc.claude_pids = lambda: {111}
 os.environ["MAESTRO_ROOTS"] = str(root / "none")
 
 rows = board.all_orchestrations(root)
-check("the rail lists live sessions only", [r["session"] for r in rows] == [LIVE_A, LIVE_B], rows)
-check("the one that needs you is first", rows[0]["needsInput"] is True)
-check("a live session says what its agents are doing", rows[0]["line"] == "wire the parser, draft the copy", rows[0])
-check("with none running it says the latest", rows[1]["line"] == "trace the rules", rows[1])
+RAIL = {LIVE_A, LIVE_B, HUGE_UPD, NAN_UPD}
+by_sid = {r["session"]: r for r in rows}
+check("the rail lists live sessions only", {r["session"] for r in rows} == RAIL and len(rows) == len(RAIL), rows)
+check("the one that needs you is first", rows[0]["needsInput"] is True and rows[0]["session"] == LIVE_A)
+check("a live session says what its agents are doing", by_sid[LIVE_A]["line"] == "wire the parser, draft the copy", rows[0])
+check("with none running it says the latest", by_sid[LIVE_B]["line"] == "trace the rules", by_sid[LIVE_B])
+check("an unusable `updated` becomes the file's time", all(
+    isinstance(by_sid[x]["updated"], float) and abs(by_sid[x]["updated"] - now) < 600 for x in (HUGE_UPD, NAN_UPD)), by_sid)
 s = board.summarise(repo, stale, is_claude=lambda p: False)
 check("a dead session never shows agents as running", s["live"] == 0 and s["liveSession"] is False, s)
 h = board.history(root, home=home)
-EXPECT = [ENDED, NAN1, NAN2, NAN3, DEAD_STALE]
+EXPECT = [ENDED, NAN1, NAN2, NAN3, HUGE_END, META_NAN, DEAD_STALE]
 check("history is ended sessions that can be resumed", [x["session"] for x in h] == EXPECT, h)
 check("a non-finite `ended` falls back to the last update", all(
     isinstance(x["endedAt"], float) and abs(x["endedAt"]) != float("inf") and x["endedAt"] == x["endedAt"]
     for x in h if x["session"] in (NAN1, NAN2, NAN3)), h)
 check("a malformed ledger, ended or live, does not empty the rail or History",
-      all(x["session"] != BADEND for x in h) and [r["session"] for r in rows] == [LIVE_A, LIVE_B], (h, rows))
+      all(x["session"] != BADEND for x in h) and {r["session"] for r in rows} == RAIL, (h, rows))
 check("a ledger with no session id is not in History", all(
     not x["id"].endswith("nosessio") and x["session"] != NOSID for x in h), h)
 check("a folder that is not a session name is not listed", all(
@@ -165,6 +182,9 @@ check("a session folder that is a symlink is not listed", all(
 check("an ended session shows its handoff title", h[0]["line"] == "ship the résumé parser", h[0])
 check("else its latest dispatch label", h[-1]["line"] == "old stale agent", h[-1])
 check("a session with no transcript is not in history", all(x["session"] != DEAD_GONE for x in h))
+check("a meta name that is not a string is ignored", board.one_line(
+    {"nodes": {"a": {"id": "a", "status": "running", "started": 1, "description": "job"}}},
+    {"name": float("nan")}, liveA, True) == "job")
 check("your own name wins", board.one_line({"nodes": {}}, {"name": "Checkout"}, liveA, True) == "Checkout")
 check("nothing dispatched says so", board.one_line({"nodes": {"root": {}}}, {}, liveB, True) == "no agents dispatched")
 many = {"nodes": {f"a{i}": {"id": f"a{i}", "status": "running", "started": i, "description": f"job {i}"} for i in range(5)}}
@@ -208,10 +228,22 @@ def get(path):
 
 try:
     o = get("/api/orchestrations")
-    check("the rail payload counts history", o["historyCount"] == len(EXPECT) and len(o["orchestrations"]) == 2, o)
+    check("the rail payload counts history", o["historyCount"] == len(EXPECT) and len(o["orchestrations"]) == len(RAIL), o)
     check("the history endpoint", [x["session"] for x in get("/api/history")["history"]] == EXPECT)
     body = raw("/api/history") + raw("/api/orchestrations")
     check("the bodies hold no NaN or Infinity", "NaN" not in body and "Infinity" not in body)
+
+    def strict(c):
+        raise ValueError(c)
+    try:
+        json.loads(raw("/api/history"), parse_constant=strict)
+        json.loads(raw("/api/orchestrations"), parse_constant=strict)
+        parsed = True
+    except ValueError as e:
+        parsed = f"rejected {e}"
+    check("both bodies parse with a strict parser", parsed is True, parsed)
+    check("a name that is not a string is ignored", all(
+        x["name"] == "shop" for x in get("/api/history")["history"] if x["session"] == META_NAN))
 finally:
     srv.shutdown()
 

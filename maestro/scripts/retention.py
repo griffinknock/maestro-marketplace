@@ -203,7 +203,10 @@ def last_update(state, d):
     neither can be read, infinity: that is never old, so the folder is kept."""
     u = state.get("updated")
     if isinstance(u, (int, float)) and not isinstance(u, bool) and u == u:
-        return float(u)
+        try:
+            return float(u)
+        except (OverflowError, ValueError):
+            pass                    # too large to be a time: as if absent
     try:
         return os.lstat(Path(d) / "state.json").st_mtime
     except OSError:
@@ -287,7 +290,7 @@ def plan(repo, now, is_claude=None, home=None):
                 action, names_ = "trim", ("events.jsonl",)
             else:
                 continue
-        except (OSError, ValueError, RuntimeError, TypeError):
+        except (OSError, ValueError, RuntimeError, TypeError, ArithmeticError):
             continue                # in doubt, keep
         files = [d / n for n in names_ if _is_file(d / n)]
         if files:

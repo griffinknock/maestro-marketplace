@@ -106,6 +106,15 @@ check("resumable needs a real file", retention.resumable({"session_id": "aaaa", 
 check("a non-string transcript falls through", retention.transcript_path({"transcript": 5, "session_id": "a", "cwd": ""}, home) is None)
 check("last_update prefers the recorded time", retention.last_update({"updated": 123.0}, tmp) == 123.0)
 
+hugedir = tmp / "hugeupd"; hugedir.mkdir(); (hugedir / "state.json").write_text("{}")
+try:
+    got = retention.last_update({"updated": 10**400}, hugedir)
+except Exception as e:
+    got = f"raised {type(e).__name__}"
+check("last_update falls back to the mtime for a number it cannot convert",
+      got == (hugedir / "state.json").stat().st_mtime, got)
+hugeled = session(ws, "a000000f", sid="huge", updated=10**400)               # an unusable number
+
 dead = session(ws, "dead0000", sid="dead", updated=old, extra_files=("reports/r.md", "mock.html"))
 gone = session(ws, "a0000001", sid="gone", updated=old)                       # nothing but Maestro's files
 keep = session(ws, "a0000002", sid="keep", updated=now - 3 * 86400, transcript=make_transcript("keep"))
@@ -128,6 +137,7 @@ nosess = session(ws, "nosessio", sid=None, updated=old)
 
 entries = retention.plan(ws, now, is_claude=alive, home=home)
 by = {e["dir"].name: e for e in entries}
+check("a ledger with an unusable number plans nothing and does not break the plan", "a000000f" not in by, set(by))
 check("only the dead and the stale-log sessions are planned", set(by) == {"dead0000", "a0000001", "a0000003", "a0000008", "nosessio"}, set(by))
 check("a dead session loses Maestro's files", by["dead0000"]["action"] == "delete" and {f.name for f in by["dead0000"]["files"]} == {"state.json", "events.jsonl", "meta.json"})
 check("a resumable one loses only its old log", by["a0000003"]["action"] == "trim" and [f.name for f in by["a0000003"]["files"]] == ["events.jsonl"])
