@@ -5,7 +5,10 @@ still be resumed, and which of Maestro's files may be deleted.
 The rule, for a session folder under <repo>/.claude/maestro/<id>/:
   - live (a running claude process, or a very recent ledger): never touched.
   - the folder `current` names: never touched.
-  - not resumable (its Claude transcript is gone): Maestro's own files go.
+  - written on another machine (its recorded `host`): never touched.
+  - not resumable (its Claude transcript is certainly gone from this
+    machine's own projects folder), and not updated for DELETE_GRACE:
+    Maestro's own files go.
   - resumable, but not updated for EVENTS_TTL: only the event log goes.
   - anything else: left alone.
 
@@ -25,6 +28,7 @@ import json
 import math
 import os
 import re
+import socket
 import stat
 import subprocess
 import sys
@@ -37,6 +41,10 @@ MAESTRO_FILES = ("events.jsonl", "state.json", "meta.json", "question.json",
                  "recheck.json", "caffeinate.pid", ".llm-last", "verdict.txt",
                  ".lock", ".recheck.lock")
 EVENTS_TTL = 7 * 86400
+# Nothing is deleted from a ledger updated within this long, whatever its pid
+# or root status say: a process this machine cannot see (another computer, a
+# container sharing the repo) may still be writing it.
+DELETE_GRACE = 86400
 # No Maestro ledger is older than this (2020-01-01T00:00:00Z). A time before it
 # was edited or corrupted; it is doubt, never an age.
 MIN_PLAUSIBLE_TIME = 1577836800
@@ -168,16 +176,36 @@ def transcript_state(state, home=None):
         if stat.S_ISREG(st.st_mode):
             return "present"        # the first one found ends the search
         flag["unknown"] = True      # a link or something else: do not guess
-    unknown = flag["unknown"]
-    if not unknown:
-        # "Gone" must be a real finding. With no projects folder to search, only
-        # a recorded path whose own folder exists can say the file is absent.
-        rec = state.get("transcript")
-        rec_ok = (isinstance(rec, str) and rec and os.path.isabs(rec)
-                  and _is_dir(Path(rec).parent))
-        if not _is_dir(config_dir(home) / "projects") and not rec_ok:
-            unknown = True
-    return "unknown" if unknown else "gone"
+    if flag["unknown"]:
+        return "unknown"
+    # "Gone" must be a real finding, made with this machine's own evidence. A
+    # recorded path counts only inside this machine's own projects folder:
+    # anywhere else (another user's home, a container, a second config folder)
+    # this machine cannot see it, so its absence here proves nothing. With
+    # nothing recorded, the projects folder must exist to have been searched.
+    rec = state.get("transcript")
+    if isinstance(rec, str) and rec:
+        return "gone" if _in_own_projects(rec, home) else "unknown"
+    return "gone" if _is_dir(config_dir(home) / "projects") else "unknown"
+
+
+def _in_own_projects(p, home=None):
+    """True only when the absolute path `p` lies inside this machine's own
+    projects folder (a real folder, not a link). Both are resolved, so a link
+    inside that folder pointing out of it makes the answer False. Any path that
+    cannot be judged (relative, empty, holding a NUL, too long) is False; never
+    raises."""
+    try:
+        if not isinstance(p, str) or not p or "\0" in p or not os.path.isabs(p):
+            return False
+        projects = config_dir(home) / "projects"
+        if not _is_dir(projects):
+            return False
+        root = os.path.realpath(projects)
+        real = os.path.realpath(p)
+        return real != root and os.path.commonpath([root, real]) == root
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return False
 
 
 def transcript_path(state, home=None):
@@ -287,6 +315,26 @@ def _size(f):
         return 0
 
 
+def _hostname():
+    """This machine's hostname, or None when it cannot be read."""
+    try:
+        h = socket.gethostname()
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return h if isinstance(h, str) and h else None
+
+
+def _other_host(state, me):
+    """True when the ledger was written on another machine, or names its host
+    in a way that cannot be compared: this machine's processes and transcripts
+    say nothing about it, so it is kept. A ledger with no `host` (every one
+    written before hosts were recorded) is judged as before."""
+    h = state.get("host")
+    if h is None:
+        return False
+    return not (isinstance(h, str) and h and me is not None and h == me)
+
+
 def plan(repo, now, is_claude=None, home=None):
     """One entry per session folder under <repo>/.claude/maestro that will
     change: {"dir", "action": "delete" | "trim", "files", "bytes"}. Deletes
@@ -299,6 +347,7 @@ def plan(repo, now, is_claude=None, home=None):
     ok, cur = _current(maestro)
     if not ok:
         return []
+    me = _hostname()
     out = []
     try:
         names = sorted(os.listdir(maestro))
@@ -311,6 +360,8 @@ def plan(repo, now, is_claude=None, home=None):
         state = _read_state(d)
         if state is None or _updated_in_doubt(state):
             continue
+        if _other_host(state, me):
+            continue                # another machine's ledger: not ours to judge
         sid = state.get("session_id")
         if name != "nosessio" and not (isinstance(sid, str) and _SAFE_ID.fullmatch(sid)):
             continue                # an id that cannot be searched for: doubt
@@ -323,6 +374,8 @@ def plan(repo, now, is_claude=None, home=None):
                 continue            # live, or unknown: keep
             ts = transcript_state(state, home)
             if ts == "gone":
+                if now - last_update(state, d) <= DELETE_GRACE:
+                    continue        # a day's grace before any delete
                 action, names_ = "delete", MAESTRO_FILES
             elif (ts == "present" and now - last_update(state, d) > EVENTS_TTL
                   and _is_file(d / "events.jsonl")):

@@ -1276,6 +1276,15 @@ def apply(state, payload, d=None):
             state["pid"] = claude_pid()
         except Exception:
             state["pid"] = None
+        # The machine this session runs on: a sweep elsewhere (another
+        # computer, a container sharing the repo) leaves this ledger alone.
+        try:
+            import socket
+            host = socket.gethostname()
+            if isinstance(host, str) and host:
+                state["host"] = host
+        except Exception:
+            pass
 
     elif ev == "PreToolUse":
         tool = payload.get("tool_name") or ""

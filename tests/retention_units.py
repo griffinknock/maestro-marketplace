@@ -10,6 +10,7 @@ directory. Exit code is 0 when every check passes.
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -330,10 +331,10 @@ guard("no ~/.claude at all and no recorded transcript: unknown",
       lambda: retention.transcript_state({"session_id": "s12", "cwd": "/x"}, home2) == "unknown")
 check("and nothing is planned", retention.plan(ws12, now, is_claude=alive, home=home2) == [])
 recdir = tmp / "recdir"; recdir.mkdir()
-guard("a recorded transcript whose parent exists but is absent: gone",
-      lambda: retention.transcript_state({"transcript": str(recdir / "t.jsonl"), "session_id": "s", "cwd": ""}, home2) == "gone")
+guard("a recorded transcript outside this machine's projects folder, parent present, file absent: unknown",
+      lambda: retention.transcript_state({"transcript": str(recdir / "t.jsonl"), "session_id": "s", "cwd": ""}, home2) == "unknown")
 ws13 = new_ws(tmp, "ws13"); d13 = session(ws13, "b000000b", sid="s13", updated=old, transcript=recdir / "t.jsonl")
-check("and its session is planned for delete", [e["action"] for e in retention.plan(ws13, now, is_claude=alive, home=home2)] == ["delete"])
+check("and its session is not planned", retention.plan(ws13, now, is_claude=alive, home=home2) == [])
 guard("projects present and the id nowhere in it: gone",
       lambda: retention.transcript_state({"session_id": "nowhere1", "cwd": "/q"}, home) == "gone")
 
@@ -448,6 +449,82 @@ ws25 = new_ws(tmp, "ws25")
 for i, odd in enumerate(("abc def", "abc\n", "a/b", "*")):
     raw(ws25, f"f{i:07x}", odd, old)
 check("a hex folder whose session id cannot be searched is kept", retention.plan(ws25, now, is_claude=alive, home=home) == [])
+
+# A1: a ledger written on another machine, or in a container sharing the repo,
+# is never judged by this machine's evidence.
+def a1_ledger(ws_, name, sid, *, updated, pid=MISSING, root_status="idle", transcript=None,
+              host=MISSING, agents=None):
+    d = ws_ / ".claude/maestro" / name; d.mkdir()
+    st = {"session_id": sid, "cwd": str(ws_), "updated": updated,
+          "nodes": {"root": {"id": "root", "status": root_status}, **(agents or {})}}
+    if pid is not MISSING:
+        st["pid"] = pid
+    if transcript is not None:
+        st["transcript"] = str(transcript)
+    if host is not MISSING:
+        st["host"] = host
+    (d / "state.json").write_text(json.dumps(st))
+    (d / "events.jsonl").write_text("x"); (d / "meta.json").write_text("{}")
+    return d
+
+
+def actions(ws_, is_claude=alive, home_=home):
+    return [e["action"] for e in retention.plan(ws_, now, is_claude=is_claude, home=home_)]
+
+
+CONT = "c0a1a1a1-0000-0000-0000-000000000000"
+ws30 = new_ws(tmp, "ws30")
+a1_ledger(ws30, CONT[:8], CONT, updated=now - 30, pid=1, root_status="running",
+          transcript=f"/home/node/.claude/projects/-workspace/{CONT}.jsonl",
+          agents={"a1": {"id": "a1", "status": "running"}})
+check("A1: a container's ledger updated 30 seconds ago (pid 1, transcript under /home/node) is not planned",
+      actions(ws30, is_claude=lambda p: False) == [], actions(ws30, is_claude=lambda p: False))
+ws30b = new_ws(tmp, "ws30b")
+a1_ledger(ws30b, CONT[:8], CONT, updated=old, pid=1, root_status="running",
+          transcript=f"/home/node/.claude/projects/-workspace/{CONT}.jsonl")
+check("A1: the same ledger 40 days old is still not planned (its transcript is recorded elsewhere)",
+      actions(ws30b, is_claude=lambda p: False) == [], actions(ws30b, is_claude=lambda p: False))
+ws31 = new_ws(tmp, "ws31"); a1_ledger(ws31, "c1000001", "gracea1", updated=now - 2 * 3600, pid=999, root_status="done")
+check("A1: a dead pid, root done, no transcript, updated 2 hours ago: not planned (a day's grace)",
+      actions(ws31) == [], actions(ws31))
+ws32 = new_ws(tmp, "ws32"); a1_ledger(ws32, "c1000002", "gracea2", updated=now - 2 * 86400, pid=999, root_status="done")
+check("A1: the same updated 2 days ago: delete", actions(ws32) == ["delete"], actions(ws32))
+otherhome = tmp / "otherhome"; (otherhome / ".claude/projects/p").mkdir(parents=True)
+ws33 = new_ws(tmp, "ws33")
+a1_ledger(ws33, "c1000003", "elsewh1", updated=old, transcript=otherhome / ".claude/projects/p/elsewh1.jsonl")
+check("A1: a transcript recorded under another home, its projects folder present: not planned even at 40 days",
+      actions(ws33) == [], actions(ws33))
+guard("A1: and its transcript state is unknown",
+      lambda: retention.transcript_state({"transcript": str(otherhome / ".claude/projects/p/elsewh1.jsonl"),
+                                          "session_id": "elsewh1", "cwd": ""}, home) == "unknown")
+ws34 = new_ws(tmp, "ws34")
+a1_ledger(ws34, "c1000004", "ownpr1", updated=old, transcript=home / ".claude/projects/vanished-folder/ownpr1.jsonl")
+check("A1: a transcript recorded in this machine's own projects folder, file and folder gone, 40 days: delete",
+      actions(ws34) == ["delete"], actions(ws34))
+outdir = tmp / "outdir"; outdir.mkdir()
+(home / ".claude/projects/linkout").symlink_to(outdir)
+ws35 = new_ws(tmp, "ws35")
+a1_ledger(ws35, "c1000005", "linkout1", updated=old, transcript=home / ".claude/projects/linkout/linkout1.jsonl")
+check("A1: a recorded path whose folder in projects is a link out of it is doubt: not planned",
+      actions(ws35) == [], actions(ws35))
+ODD = ("", "rel/x.jsonl", "/a\0b.jsonl", "/" + "a" * 100000, "/" + "/".join(["b" * 200] * 600))
+guard("A1: an odd recorded path (empty, relative, NUL, very long) never raises and is never inside projects",
+      lambda: all(retention._in_own_projects(p, home) is False for p in ODD)
+      and all(retention.transcript_state({"transcript": p, "session_id": "oddp1", "cwd": ""}, home)
+              in ("unknown", "gone") for p in ODD))
+guard("A1: and only the empty one (not a recorded path) can be gone",
+      lambda: [retention.transcript_state({"transcript": p, "session_id": "oddp1", "cwd": ""}, home)
+               for p in ODD] == ["gone", "unknown", "unknown", "unknown", "unknown"])
+ME = socket.gethostname()
+for i, (label, host, want) in enumerate((("another machine's", ME + "-elsewhere", []), ("this machine's", ME, ["delete"]),
+                                         ("no", MISSING, ["delete"]), ("an unusable", 5, []))):
+    w = new_ws(tmp, f"ws36-{i}")
+    a1_ledger(w, "c1000006", "hostx1", updated=old, host=host)
+    check(f"A1: {label} host, 40 days old, no transcript: " + ("not planned" if not want else "judged normally"),
+          actions(w) == want, actions(w))
+c_host = replay.Conductor(PLUGIN, replay.workspace(), "c1000007-0000-0000-0000-000000000000")
+c_host.fire(hook_event_name="SessionStart", source="startup")
+check("A1: a replayed SessionStart records this machine's host", c_host.state().get("host") == ME, c_host.state().get("host"))
 
 # CLI
 parent = tmp / "parent"; parent.mkdir()
