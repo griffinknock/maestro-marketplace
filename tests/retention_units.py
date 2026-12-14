@@ -373,6 +373,56 @@ e16 = retention.plan(ws16, now, is_claude=alive, home=home)
 check("a session whose state.json could not be removed is not counted",
       retention.apply(e16)["sessions"] == 0 and (d16 / "state.json" / "x").exists())
 
+# addendum (a): a broken session id is doubt for a hex folder; a recorded pid is checked first
+ws20 = new_ws(tmp, "ws20"); MISSING = object(); n20 = [0]
+def raw(ws_, name, sid, upd, pid=None, mtime=None):
+    d = ws_ / ".claude/maestro" / name; d.mkdir()
+    st = LEDGER(updated=upd)
+    if sid is not MISSING:
+        st["session_id"] = sid
+    if pid is not None:
+        st["pid"] = pid
+    (d / "state.json").write_text(json.dumps(st)); (d / "events.jsonl").write_text("x")
+    if mtime is not None:
+        os.utime(d / "state.json", (mtime, mtime))
+    return d
+broken = []
+for sid in (MISSING, "", 123, ["abc"]):
+    for upd in (now - 5, old):
+        for pid in (None, 999, 111):
+            n20[0] += 1; broken.append(raw(ws20, f"c{n20[0]:07x}", sid, upd, pid).name)
+check("a hex folder with a broken session id is never planned, fresh or old, dead pid or none or live",
+      retention.plan(ws20, now, is_claude=alive, home=home) == [], [e["dir"].name for e in retention.plan(ws20, now, is_claude=alive, home=home)])
+ws21 = new_ws(tmp, "ws21"); raw(ws21, "nosessio", MISSING, old, pid=111)
+check("nosessio with a live pid is kept", retention.plan(ws21, now, is_claude=alive, home=home) == [])
+ws21b = new_ws(tmp, "ws21b"); raw(ws21b, "nosessio", MISSING, old)
+check("nosessio with no pid and no session id is still pruned",
+      [e["action"] for e in retention.plan(ws21b, now, is_claude=alive, home=home)] == ["delete"])
+check("a live pid keeps a folder whatever the id says", retention.plan(ws21, now, is_claude=lambda p: True, home=home) == [])
+ws21c = new_ws(tmp, "ws21c"); raw(ws21c, "c0000fff", "", old, pid=111)
+check("an unknown pid with a broken id is kept", retention.plan(ws21c, now, is_claude=lambda p: None, home=home) == [])
+
+# addendum (b): CLAUDE_CONFIG_DIR
+cfg = tmp / "cfg"; (cfg / "projects/p").mkdir(parents=True); (cfg / "projects/p/cfgsid.jsonl").write_text("x")
+home3 = tmp / "home3"; (home3 / ".claude/projects").mkdir(parents=True)
+def ts_in_sub(set_cfg):
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import retention; "
+            "print(retention.transcript_state({'session_id': 'cfgsid', 'cwd': '/zz'}))")
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+    env["HOME"] = str(home3)
+    if set_cfg:
+        env["CLAUDE_CONFIG_DIR"] = str(cfg)
+    return subprocess.run([sys.executable, "-c", code, str(PLUGIN)], capture_output=True, text=True, env=env).stdout.strip()
+guard("CLAUDE_CONFIG_DIR is where transcripts are looked for", lambda: ts_in_sub(True) == "present")
+guard("unset, behaviour is as before", lambda: ts_in_sub(False) == "gone")
+guard("config_dir(home) is home/.claude", lambda: retention.config_dir(home3) == home3 / ".claude")
+
+# addendum (c): an impossible updated is doubt
+ws22 = new_ws(tmp, "ws22")
+for i, bad in enumerate((0, -1, -5e300)):
+    raw(ws22, f"d{i:07x}", "sid" + str(i), bad, mtime=old)
+check("an updated of 0 or below is doubt, not an age", retention.plan(ws22, now, is_claude=alive, home=home) == [])
+
 # CLI
 parent = tmp / "parent"; parent.mkdir()
 ws2 = new_ws(parent, "repo2")

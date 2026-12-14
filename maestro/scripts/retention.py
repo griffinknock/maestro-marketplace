@@ -44,6 +44,15 @@ SESSION_DIR = re.compile(r"^(?:[0-9a-f]{8}|nosessio)$")
 _SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
+def config_dir(home=None):
+    """Claude Code's config folder. With `home` given it is <home>/.claude;
+    otherwise $CLAUDE_CONFIG_DIR when set to something, else ~/.claude."""
+    if home is not None:
+        return Path(home) / ".claude"
+    env = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(env) if env else Path.home() / ".claude"
+
+
 def session_live(state, now, is_claude=proc.is_claude):
     """Is this session still running? An ended session is not; one with no
     session id is not (a hook call without one writes a ghost ledger); one with
@@ -82,20 +91,28 @@ def pid_is_claude(pid):
     return proc._is_claude_cmd(cmd)
 
 
-def _live(state, now, d, is_claude):
-    """True live, False ended, None unknown. Unknown keeps the folder."""
-    sid = state.get("session_id")
-    if not isinstance(sid, str) or not sid:
-        return False
-    root = (state.get("nodes") or {}).get("root")
-    if isinstance(root, dict) and root.get("status") == "done":
-        return False
+def _live(state, now, d, is_claude, name=""):
+    """True live, False ended, None unknown. Unknown keeps the folder. A
+    recorded pid is asked first: a running process outranks whatever else the
+    ledger says. Only the `nosessio` ghost ledger may lack a session id; for
+    any other folder a missing or unusable one is doubt."""
     pid = state.get("pid")
     if pid is not None:
         if not isinstance(pid, int) or isinstance(pid, bool):
             return None
         r = is_claude(pid)
-        return None if r is None else bool(r)
+        if r is None:
+            return None
+        if r:
+            return True
+    sid = state.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return False if name == "nosessio" else None
+    root = (state.get("nodes") or {}).get("root")
+    if isinstance(root, dict) and root.get("status") == "done":
+        return False
+    if pid is not None:
+        return False                # a known-dead pid
     return now - last_update(state, d) <= 86400
 
 
@@ -112,11 +129,10 @@ def _iter_candidates(state, home, flag):
         if not p.is_absolute():
             flag["unknown"] = True          # relative to who knows what
     sid, cwd = state.get("session_id"), state.get("cwd")
-    home = Path(home) if home is not None else Path.home()
     if isinstance(sid, str) and sid and isinstance(cwd, str) and cwd:
-        yield home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl"
+        yield config_dir(home) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl"
     if isinstance(sid, str) and _SAFE_ID.fullmatch(sid):
-        projects = home / ".claude" / "projects"
+        projects = config_dir(home) / "projects"
         try:
             with os.scandir(projects) as it:
                 for ent in it:
@@ -153,11 +169,10 @@ def transcript_state(state, home=None):
     if not unknown:
         # "Gone" must be a real finding. With no projects folder to search, only
         # a recorded path whose own folder exists can say the file is absent.
-        home_ = Path(home) if home is not None else Path.home()
         rec = state.get("transcript")
         rec_ok = (isinstance(rec, str) and rec and os.path.isabs(rec)
                   and _is_dir(Path(rec).parent))
-        if not _is_dir(home_ / ".claude" / "projects") and not rec_ok:
+        if not _is_dir(config_dir(home) / "projects") and not rec_ok:
             unknown = True
     return "unknown" if unknown else "gone"
 
@@ -175,8 +190,7 @@ def transcript_path(state, home=None):
         return Path(t)
     sid, cwd = state.get("session_id"), state.get("cwd")
     if isinstance(sid, str) and sid and isinstance(cwd, str) and cwd:
-        home = Path(home) if home is not None else Path.home()
-        return home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl"
+        return config_dir(home) / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl"
     return None
 
 
@@ -216,8 +230,8 @@ def last_update(state, d):
 
 def _updated_in_doubt(state):
     """True when the ledger has an `updated` key that is not a finite real
-    number (a bool, a string, NaN, an infinity, an integer too large for a
-    float, a list...). That is doubt, never age: the folder is kept. Only a
+    number above zero (a bool, a string, NaN, an infinity, zero, a negative, an
+    integer too large for a float, a list...). That is doubt, never age: the folder is kept. Only a
     ledger with no `updated` key at all may age by its file's mtime."""
     if "updated" not in state:
         return False
@@ -225,7 +239,7 @@ def _updated_in_doubt(state):
     if not isinstance(u, (int, float)) or isinstance(u, bool):
         return True
     try:
-        return not math.isfinite(float(u))
+        return not (math.isfinite(float(u)) and float(u) > 0)
     except (OverflowError, ValueError):
         return True
 
@@ -297,7 +311,7 @@ def plan(repo, now, is_claude=None, home=None):
         try:
             if cur is not None and d.resolve() == cur:
                 continue
-            if _live(state, now, d, is_claude) is not False:
+            if _live(state, now, d, is_claude, name) is not False:
                 continue            # live, or unknown: keep
             ts = transcript_state(state, home)
             if ts == "gone":
