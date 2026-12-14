@@ -285,7 +285,7 @@ that line. Click to switch, double-click to rename.
 
 **History** is a separate list of ended sessions that can still be resumed,
 newest first. An ended session's line is the title of the handoff it wrote,
-else its latest dispatch label. Opening one shows its recorded tree; agents
+else its latest dispatch label, else `no agents dispatched`. Opening one shows its recorded tree; agents
 that never reported finishing show as orphaned, never as running. **Resume**
 opens a terminal tab running `claude --resume <session id>` in the session's
 folder. It refuses a session that is still running or whose transcript is gone.
@@ -300,8 +300,10 @@ folder. It refuses a session that is still running or whose transcript is gone.
   input`, so the prompt is **typed but not sent**. Needs macOS Automation
   permission, granted on first use.
 
-`POST /api/spawn` and `/api/meta` refuse any non-loopback client, so `--lan`
-gives other devices a read-only view. They also refuse anything but a JSON
+`POST /api/spawn`, `/api/meta` and `/api/resume` refuse any non-loopback
+client, so over `--lan` other devices cannot spawn, rename or resume. They
+can still dismiss a question and drive the music transport: those are GET
+routes with no client check. The POST routes also refuse anything but a JSON
 body (`Content-Type: application/json`) from the board's own page
 (`Origin: http://127.0.0.1:<port>` or `http://localhost:<port>`) or from no
 page at all (`curl`), so another site open in your browser cannot spawn a tab.
@@ -834,7 +836,8 @@ so one orphaned by a deleted session dir dies on its own.
 ```
 .claude/maestro/
   current                  pointer to the newest session dir
-  .pruned-at               when the cleanup last ran for this repo
+  .pruned-at               written by the session-start hook when it starts a cleanup (the
+                           cleanup itself writes nothing)
   <session-id>/
     events.jsonl           every hook payload, appended (of a prompt you
                            send, only its length, never its text)
@@ -906,7 +909,8 @@ you want repo-scoped lessons shared with the team.
   `MAESTRO_RETENTION=0` turns it off.
 - **By hand:** `python3 maestro/scripts/retention.py ROOT...` is a dry run that
   reports per repo what it would remove (ROOT is a repo or a folder of repos);
-  `--repo PATH` limits it to exactly one repo; `--apply` deletes and reports
+  `--repo PATH` limits it to exactly that repo (repeatable, and it mixes
+  with ROOT arguments; a path with no `.claude/maestro` is skipped); `--apply` deletes and reports
   what was actually removed.
 
 ---
@@ -931,8 +935,9 @@ you want repo-scoped lessons shared with the team.
 - Token totals refresh on stop events only: a live agent shows nothing until
   its first `SubagentStop`, and an agent whose stop never matches its node
   (see reaping) keeps `tokens: 0`. Totals are floor values, not billing.
-- The board acts only to spawn a tab, resume a session, dismiss a question, and
-  drive the music transport.
+- The board changes things in five places: spawn a tab, resume a session,
+  rename or recolour one (`meta.json`), dismiss a question, and the music
+  transport.
 - **A session Maestro has deleted cannot be brought back**, and a session whose
   transcript Claude Code has removed leaves History. On a machine with more than
   one Claude config folder, a transcript in the one the cleanup does not look
