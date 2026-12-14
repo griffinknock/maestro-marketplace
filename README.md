@@ -284,11 +284,19 @@ dispatched`. A name you gave a session is its title and is never repeated as
 that line. Click to switch, double-click to rename.
 
 **History** is a separate list of ended sessions that can still be resumed,
-newest first. An ended session's line is the title of the handoff it wrote,
-else its latest dispatch label, else `no agents dispatched`. Opening one shows its recorded tree; agents
-that never reported finishing show as orphaned, never as running. **Resume**
-opens a terminal tab running `claude --resume <session id>` in the session's
-folder. It refuses a session that is still running or whose transcript is gone.
+newest first. It lists only sessions that have certainly ended. When the board
+cannot take a process snapshot, History is empty and no session with a
+recorded pid is on the rail; a session its ledger does not mark ended, whose
+recorded pid is not a usable pid, is on neither list; and a session whose id
+is running, or cannot be judged, in another ledger folder (it was resumed from
+another directory) is left out. An
+ended session's line is the title of the handoff it wrote, else its latest
+dispatch label, else `no agents dispatched`. Opening one shows its recorded
+tree; agents that never reported finishing show as orphaned, never as running.
+**Resume** opens a terminal tab running `claude --resume <session id>` in the
+session's folder. It refuses with 409 a session that is still running (in its
+own folder or another), or whose state it cannot tell, and with 410 one whose
+transcript is gone.
 
 `+ New orchestration` spawns a real terminal tab in the right directory with
 `claude` running.
@@ -300,14 +308,17 @@ folder. It refuses a session that is still running or whose transcript is gone.
   input`, so the prompt is **typed but not sent**. Needs macOS Automation
   permission, granted on first use.
 
-`POST /api/spawn`, `/api/meta` and `/api/resume` refuse any non-loopback
-client, so over `--lan` other devices cannot spawn, rename or resume. They
-can still dismiss a question and drive the music transport: those are GET
-routes with no client check. The POST routes also refuse anything but a JSON
-body (`Content-Type: application/json`) from the board's own page
-(`Origin: http://127.0.0.1:<port>` or `http://localhost:<port>`) or from no
-page at all (`curl`), so another site open in your browser cannot spawn a tab.
-Spawn also rejects a repo outside the watched roots.
+Everything on the board that changes something is a POST: `/api/spawn`,
+`/api/resume`, `/api/meta`, `/api/dismiss`, and `/api/music` with an action.
+Each refuses any non-loopback client, so over `--lan` other devices can see
+the board but cannot spawn, resume, rename, dismiss a question or drive the
+music transport. Each also refuses anything but a JSON body (`Content-Type:
+application/json`) from the board's own page (`Origin: http://127.0.0.1:<port>`
+or `http://localhost:<port>`) or from no page at all (`curl`), so another site
+open in your browser cannot use them. `GET /api/dismiss`, and a `GET
+/api/music` carrying an action, answer 405. Spawn rejects a repo outside the
+watched roots; Resume and Dismiss accept only a real session folder of a
+watched repo, never a symlink.
 
 ### API
 
@@ -315,17 +326,18 @@ Spawn also rejects a repo outside the watched roots.
 |---|---|
 | `GET /api/state[?id=]` | Reconstructed tree for a session |
 | `GET /api/orchestrations` | The live sessions across every watched repo, and `historyCount` |
-| `GET /api/history` | Ended sessions that can still be resumed, newest first |
+| `GET /api/history` | Sessions that have certainly ended and can still be resumed, newest first |
 | `GET /api/stream[?id=]` | SSE, pushes on `state.json` mtime change |
 | `GET /api/events` | Last 400 ledger events |
 | `GET /api/question[?id=]` | Pending blocking question, or `null` |
-| `GET /api/dismiss[?id=]` | Clears the question and `needs_input` |
-| `GET /api/music[?a=]` | Spotify/Music transport; `a=next\|prev\|playpause` |
+| `GET /api/music` | What Spotify/Music is playing |
 | `GET /api/shot?p=` | A screenshot, path-checked against the watched roots |
 | `GET /api/net` | Bind address plus reachable tailnet/LAN URLs |
 | `POST /api/spawn` | `{repo,name,prompt,color,newWindow}` — loopback, same-origin JSON only |
 | `POST /api/meta` | `{id,name,color}` — loopback, same-origin JSON only |
 | `POST /api/resume` | `{id}` — opens `claude --resume` in a new tab; loopback, same-origin JSON only, a session folder inside a watched repo |
+| `POST /api/dismiss` | `{id}` — clears the question and `needs_input`; loopback, same-origin JSON only, a session folder inside a watched repo |
+| `POST /api/music` | `{a}` — Spotify/Music transport, `a` is `next\|prev\|playpause`; loopback, same-origin JSON only |
 
 ---
 
@@ -895,14 +907,24 @@ you want repo-scoped lessons shared with the team.
   ledger), and the folder goes only if it is then empty. Nothing else under
   `.claude/maestro/` is ever touched (mocks, plans, handoffs, reports,
   screenshots), and no symlink is followed.
-- **Ended, transcript gone:** loses its Maestro files. **Ended, still
-  resumable:** loses only its `events.jsonl`, 7 days after its last update.
-- **Never:** a live session, or the session `current` points to.
+- **Ended, transcript gone, not updated for a day:** loses its Maestro files.
+  Nothing is deleted from a ledger updated in the last 24 hours, whatever its
+  process or status say. **Ended, still resumable:** loses only its
+  `events.jsonl`, 7 days after its last update.
+- **Never:** a live session; the session `current` points to (matched as the
+  folder itself, however its path is spelled); a ledger written on another
+  machine. Each session records its host when it starts, and a ledger naming
+  another host is left alone (one written before hosts were recorded is judged
+  as before).
 - **When it cannot tell, it keeps:** a process check that cannot answer, a
-  transcript folder it cannot read or find, an unreadable or malformed ledger,
-  a missing or malformed session id, an impossible timestamp. Transcripts are
-  looked for at the path the ledger recorded, then under the Claude config
-  folder's `projects/` (`$CLAUDE_CONFIG_DIR` when set, else `~/.claude`).
+  transcript folder it cannot read or find, a transcript recorded outside this
+  machine's Claude config folder (another home, a container, a second config
+  folder), an unreadable or malformed ledger, a missing or malformed session
+  id, an impossible timestamp, a `current` that is not a plain file.
+  Transcripts are looked for at the path the ledger recorded, then under the
+  Claude config folder's `projects/` (`$CLAUDE_CONFIG_DIR` when set, else
+  `~/.claude`); a transcript counts as gone only when it is absent from that
+  `projects/` folder.
 - **It runs by itself** at a session's start (a fresh start only, not resume,
   clear or compact, and never inside a subagent), in the background, at most
   once a day per repo, for that repo only. The session never waits for it.
@@ -911,7 +933,9 @@ you want repo-scoped lessons shared with the team.
   reports per repo what it would remove (ROOT is a repo or a folder of repos);
   `--repo PATH` limits it to exactly that repo (repeatable, and it mixes
   with ROOT arguments; a path with no `.claude/maestro` is skipped); `--apply` deletes and reports
-  what was actually removed.
+  what was actually removed. A `--repo` with no path or one starting with `-`,
+  or an unknown option, is a usage error: exit 2, and nothing is planned or
+  deleted.
 
 ---
 
@@ -937,11 +961,14 @@ you want repo-scoped lessons shared with the team.
   (see reaping) keeps `tokens: 0`. Totals are floor values, not billing.
 - The board changes things in five places: spawn a tab, resume a session,
   rename or recolour one (`meta.json`), dismiss a question, and the music
-  transport.
+  transport. Each is a loopback-only, same-origin JSON POST.
 - **A session Maestro has deleted cannot be brought back**, and a session whose
   transcript Claude Code has removed leaves History. On a machine with more than
   one Claude config folder, a transcript in the one the cleanup does not look
-  in is treated as gone when the ledger did not record its path.
+  in is treated as gone when the ledger did not record its path (a recorded
+  path outside that folder is doubt, and the session is kept). If this
+  machine's hostname changes, the cleanup keeps ledgers recorded under the old
+  name as another machine's.
 - Split-pane agent teams need tmux or iTerm2. In-process mode is the default.
 - **Lessons ledger is tamper-evident, not tamper-proof.** It catches
   accidental or naive edits, not deliberate forgery by code that already has

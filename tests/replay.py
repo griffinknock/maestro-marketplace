@@ -28,7 +28,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN = REPO / "maestro" / "scripts"
-ENV = {**os.environ, "MAESTRO_CAFFEINATE": "0", "MAESTRO_QUIET": "1",
+# Never the real Claude config: a test that wants one sets CLAUDE_CONFIG_DIR itself.
+ENV = {**{k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"},
+       "MAESTRO_CAFFEINATE": "0", "MAESTRO_QUIET": "1",
        # A replayed SessionStart must never start the retention sweep; the one
        # test that wants it (retention_units.py) switches it on for its own run.
        "MAESTRO_RETENTION": "0",

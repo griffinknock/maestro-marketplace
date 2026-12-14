@@ -27,6 +27,10 @@ sys.path.insert(0, str(PLUGIN))
 import proc
 import retention
 
+# Never the real Claude config, here or in any subprocess started from here;
+# the one check that wants CLAUDE_CONFIG_DIR sets it for its own subprocess.
+os.environ.pop("CLAUDE_CONFIG_DIR", None)
+
 FAILURES = []
 
 
@@ -35,6 +39,9 @@ def check(name, cond, detail=""):
     if not cond:
         FAILURES.append(name)
 
+
+check("D: no test process here or its subprocesses reads the real Claude config",
+      "CLAUDE_CONFIG_DIR" not in os.environ and "CLAUDE_CONFIG_DIR" not in replay.ENV)
 
 tmp = Path(tempfile.mkdtemp(prefix="maestro-retention-")).resolve()
 home = tmp / "home"; home.mkdir()

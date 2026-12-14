@@ -24,6 +24,10 @@ from replay import PLUGIN, REPO
 sys.path.insert(0, str(PLUGIN))
 import board
 
+# History looks for transcripts under $CLAUDE_CONFIG_DIR when it is set: never
+# the real one here.
+os.environ.pop("CLAUDE_CONFIG_DIR", None)
+
 FAILURES = []
 
 
@@ -32,6 +36,9 @@ def check(name, cond, detail=""):
     if not cond:
         FAILURES.append(name)
 
+
+check("D: History in this process never reads the real Claude config",
+      "CLAUDE_CONFIG_DIR" not in os.environ)
 
 LIVE_A = "aaaa0001-0000-0000-0000-000000000000"
 LIVE_B = "bbbb0002-0000-0000-0000-000000000000"
