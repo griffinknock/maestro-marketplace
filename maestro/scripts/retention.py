@@ -40,7 +40,7 @@ EVENTS_TTL = 7 * 86400
 # (or "nosessio" when a hook call had none). Anything else under
 # .claude/maestro is the user's own and is never considered.
 SESSION_DIR = re.compile(r"^(?:[0-9a-f]{8}|nosessio)$")
-_SAFE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def session_live(state, now, is_claude=proc.is_claude):
@@ -113,7 +113,7 @@ def _candidates(state, home):
     home = Path(home) if home is not None else Path.home()
     if isinstance(sid, str) and sid and isinstance(cwd, str) and cwd:
         out.append(home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", cwd) / f"{sid}.jsonl")
-    if isinstance(sid, str) and _SAFE_ID.match(sid):
+    if isinstance(sid, str) and _SAFE_ID.fullmatch(sid):
         projects = home / ".claude" / "projects"
         try:
             with os.scandir(projects) as it:
@@ -141,6 +141,15 @@ def transcript_state(state, home=None):
         if stat.S_ISREG(st.st_mode):
             return "present"
         unknown = True              # a link or something else: do not guess
+    if not unknown:
+        # "Gone" must be a real finding. With no projects folder to search, only
+        # a recorded path whose own folder exists can say the file is absent.
+        home_ = Path(home) if home is not None else Path.home()
+        rec = state.get("transcript")
+        rec_ok = (isinstance(rec, str) and rec and os.path.isabs(rec)
+                  and _is_dir(Path(rec).parent))
+        if not _is_dir(home_ / ".claude" / "projects") and not rec_ok:
+            unknown = True
     return "unknown" if unknown else "gone"
 
 
@@ -306,25 +315,33 @@ def apply(entries):
             except OSError:
                 continue
             mfd, sfd = fds[2], fds[3]
-            removed = 0
-            for f in e["files"]:
-                f = Path(f)
+            removed = left = 0
+            state_gone = False
+            # state.json last: plan() needs it, so an interrupted run leaves
+            # a folder the next run still recognises and finishes.
+            files = [Path(f) for f in e["files"]]
+            files.sort(key=lambda f: f.name == "state.json")
+            for f in files:
                 if f.name not in MAESTRO_FILES or f.parent != d:
                     continue
+                if f.name == "state.json" and e["action"] == "delete" and left:
+                    continue        # something else is still there: keep the marker
                 try:
                     st = os.lstat(f.name, dir_fd=sfd)
                     if not stat.S_ISREG(st.st_mode):
+                        left += 1
                         continue
                     os.unlink(f.name, dir_fd=sfd)
                 except OSError:
+                    left += 1
                     continue
                 removed += 1
                 nbytes += st.st_size
-            if removed:
-                if e["action"] == "delete":
-                    sessions += 1
-                elif e["action"] == "trim":
-                    trimmed += 1
+                state_gone = state_gone or f.name == "state.json"
+            if e["action"] == "delete" and state_gone:
+                sessions += 1
+            elif e["action"] == "trim" and removed:
+                trimmed += 1
             if e["action"] == "delete":
                 try:
                     os.rmdir(d.name, dir_fd=mfd)    # fails if anything is left

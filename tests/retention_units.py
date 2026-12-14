@@ -285,6 +285,56 @@ nl = ws11 / ".claude/maestro/abcdef12\n"; nl.mkdir()
 (nl / "state.json").write_text(json.dumps(LEDGER(session_id="n", updated=old)))
 check("a folder named with a trailing newline is skipped", retention.plan(ws11, now, is_claude=alive, home=home) == [])
 
+# round 2 (a): a missing projects folder is doubt, not "every transcript is gone"
+home2 = tmp / "home2"; home2.mkdir()
+ws12 = new_ws(tmp, "ws12"); d12 = session(ws12, "b000000a", sid="s12", updated=old)
+guard("no ~/.claude at all and no recorded transcript: unknown",
+      lambda: retention.transcript_state({"session_id": "s12", "cwd": "/x"}, home2) == "unknown")
+check("and nothing is planned", retention.plan(ws12, now, is_claude=alive, home=home2) == [])
+recdir = tmp / "recdir"; recdir.mkdir()
+guard("a recorded transcript whose parent exists but is absent: gone",
+      lambda: retention.transcript_state({"transcript": str(recdir / "t.jsonl"), "session_id": "s", "cwd": ""}, home2) == "gone")
+ws13 = new_ws(tmp, "ws13"); d13 = session(ws13, "b000000b", sid="s13", updated=old, transcript=recdir / "t.jsonl")
+check("and its session is planned for delete", [e["action"] for e in retention.plan(ws13, now, is_claude=alive, home=home2)] == ["delete"])
+guard("projects present and the id nowhere in it: gone",
+      lambda: retention.transcript_state({"session_id": "nowhere1", "cwd": "/q"}, home) == "gone")
+
+# (c) the id check is a full match
+(other / "abc\n.jsonl").write_text("x")
+guard("an id with a trailing newline is not safe, so it is not globbed",
+      lambda: retention._SAFE_ID.fullmatch("abc\n") is None
+      and retention.transcript_state({"session_id": "abc\n", "cwd": ""}, home) == "gone")
+
+# (b) state.json goes last
+ws14 = new_ws(tmp, "ws14"); d14 = session(ws14, "b000000c", sid="s14", updated=old)
+e14 = retention.plan(ws14, now, is_claude=alive, home=home)
+order = []; real_unlink = os.unlink
+def spy(path, *a, **kw):
+    order.append(path); return real_unlink(path, *a, **kw)
+os.unlink = spy
+try:
+    retention.apply(e14)
+finally:
+    os.unlink = real_unlink
+check("state.json is unlinked last", len(order) == 3 and order[-1] == "state.json", order)
+
+ws15 = new_ws(tmp, "ws15"); d15 = session(ws15, "b000000d", sid="s15", updated=old)
+e15 = retention.plan(ws15, now, is_claude=alive, home=home)
+(d15 / "events.jsonl").unlink(); (d15 / "events.jsonl").mkdir(); (d15 / "events.jsonl" / "x").write_text("x")
+got15 = retention.apply(e15)
+check("a later file that cannot be removed keeps state.json, so the job can be finished",
+      (d15 / "state.json").exists() and not (d15 / "meta.json").exists() and got15["sessions"] == 0, got15)
+shutil.rmtree(d15 / "events.jsonl"); (d15 / "events.jsonl").write_text("x")
+got15 = retention.apply(retention.plan(ws15, now, is_claude=alive, home=home))
+check("and a second plan and apply finishes it", not d15.exists() and got15["sessions"] == 1, got15)
+
+# (d) a session counts only when its state.json was removed
+ws16 = new_ws(tmp, "ws16"); d16 = session(ws16, "b000000e", sid="s16", updated=old)
+e16 = retention.plan(ws16, now, is_claude=alive, home=home)
+(d16 / "state.json").unlink(); (d16 / "state.json").mkdir(); (d16 / "state.json" / "x").write_text("x")
+check("a session whose state.json could not be removed is not counted",
+      retention.apply(e16)["sessions"] == 0 and (d16 / "state.json" / "x").exists())
+
 # CLI
 parent = tmp / "parent"; parent.mkdir()
 ws2 = new_ws(parent, "repo2")
