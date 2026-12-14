@@ -24,7 +24,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import proc
-from retention import session_live  # noqa: F401  (board.session_live stays a name)
+from retention import SESSION_DIR, last_update, resumable, session_live  # noqa: F401  (board.session_live stays a name)
 
 # ── music ───────────────────────────────────────────────────────────────
 # AppleScript against whichever player is actually running. Silently absent on
@@ -218,6 +218,96 @@ def open_question(d, state, now, is_claude=proc.is_claude):
         return None
 
 
+def _agents(state):
+    """Every node but root, as dicts, in start order. Odd data is dropped."""
+    nodes = state.get("nodes")
+    if not isinstance(nodes, dict):
+        return []
+    out = [n for k, n in nodes.items() if k != "root" and isinstance(n, dict)
+           and n.get("id") != "root"]
+
+    def started(n):
+        v = n.get("started")
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+    return sorted(out, key=started)
+
+
+def _desc(n):
+    v = n.get("description")
+    return v.strip() if isinstance(v, str) else ""
+
+
+def handoff_title(d):
+    """The text after '# Handoff — ' on the first line of this session's
+    handoff file, or None."""
+    try:
+        with open(Path(d).parent / "handoffs" / f"{Path(d).name}.md", encoding="utf-8") as f:
+            first = f.readline().strip()
+    except (OSError, ValueError):
+        return None
+    prefix = "# Handoff \u2014 "
+    if first.startswith(prefix) and first[len(prefix):].strip():
+        return first[len(prefix):].strip()
+    return None
+
+
+def one_line(state, meta, d, alive):
+    """One line saying what a session is working on, at most 120 characters."""
+    def cap(t):
+        return t if len(t) <= 120 else t[:119] + "\u2026"
+    name = meta.get("name") if isinstance(meta, dict) else None
+    if isinstance(name, str) and name.strip():
+        return cap(name.strip())
+    agents = [n for n in _agents(state) if _desc(n)]
+    latest = _desc(agents[-1]) if agents else ""
+    if alive:
+        running = [_desc(n) for n in agents if n.get("status") in ("running", "spawning")]
+        if running:
+            text = ", ".join(running[:2])
+            if len(running) > 2:
+                text += f" +{len(running) - 2} more"
+            return cap(text)
+        if latest:
+            return cap(latest)
+    else:
+        title = handoff_title(d)
+        if title:
+            return cap(title)
+        if latest:
+            return cap(latest)
+    return "no agents dispatched"
+
+
+def _row(repo, d, s, alive, now):
+    """One rail item for a session already read and judged live or not. A
+    session that is not live shows no running agents and never asks for you."""
+    nodes = [n for n in _agents(s)]
+    running = [n for n in nodes if n.get("status") in ("running", "spawning")] if alive else []
+    m = meta_of(d)
+    q = (d / "question.json").is_file()
+    updated = s.get("updated")
+    if not isinstance(updated, (int, float)) or isinstance(updated, bool) or not updated:
+        updated = (d / "state.json").stat().st_mtime      # the rail sorts on it
+    depth = [n.get("depth", 0) for n in running]
+    return {
+        "id": str(d), "repo": str(repo), "repoName": repo.name,
+        "session": s.get("session_id"),
+        "name": m.get("name") or repo.name,
+        "color": m.get("color") or "blue",
+        "createdAt": m.get("createdAt"),
+        "agents": len(nodes), "live": len(running),
+        "done": sum(1 for n in nodes if n.get("status") == "done"),
+        "failed": sum(1 for n in nodes if n.get("status") == "failed"),
+        "depth": max([x for x in depth if isinstance(x, (int, float))], default=0),
+        "lanes": len({n.get("lane") or n.get("id") for n in nodes}),
+        "liveSession": alive,
+        "needsInput": alive and (bool(s.get("needs_input")) or q),
+        "updated": updated,
+        "conductor": (s.get("nodes") or {}).get("root", {}).get("status"),
+        "line": one_line(s, m, d, alive),
+    }
+
+
 def summarise(repo, d, is_claude=proc.is_claude):
     """One rail item: what it is, who named it, and how it is doing.
     `is_claude` decides liveness; the rail passes one built from a single
@@ -226,47 +316,54 @@ def summarise(repo, d, is_claude=proc.is_claude):
         s = json.loads((d / "state.json").read_text())
     except (OSError, json.JSONDecodeError):
         return None
-    nodes = [n for n in (s.get("nodes") or {}).values() if n.get("id") != "root"]
-    live = [n for n in nodes if n.get("status") in ("running", "spawning")]
-    m = meta_of(d)
-    q = (d / "question.json").is_file()
-    alive = session_live(s, time.time(), is_claude)
-    updated = s.get("updated")
-    if not isinstance(updated, (int, float)) or isinstance(updated, bool) or not updated:
-        updated = (d / "state.json").stat().st_mtime      # the rail sorts on it
-    return {
-        "id": str(d), "repo": str(repo), "repoName": repo.name,
-        "session": s.get("session_id"),
-        "name": m.get("name") or repo.name,
-        "color": m.get("color") or "blue",
-        "createdAt": m.get("createdAt"),
-        "agents": len(nodes), "live": len(live),
-        "done": sum(1 for n in nodes if n.get("status") == "done"),
-        "failed": sum(1 for n in nodes if n.get("status") == "failed"),
-        "depth": max([n.get("depth", 0) for n in live], default=0),
-        "lanes": len({n.get("lane") or n.get("id") for n in nodes}),
-        "liveSession": alive,
-        "needsInput": alive and (bool(s.get("needs_input")) or q),
-        "updated": updated,
-        "conductor": (s.get("nodes") or {}).get("root", {}).get("status"),
-    }
+    now = time.time()
+    return _row(repo, d, s, session_live(s, now, is_claude), now)
+
+
+def _scan(extra=None, now=None, home=None, want_history=True):
+    """Walk every session folder once with one process snapshot: (the live
+    rows, the history rows). History needs a transcript lookup per ended
+    session, so it is built only when asked for."""
+    now = time.time() if now is None else now
+    snap = proc.claude_pids()
+    live, ended = [], []
+    for repo in repos(extra):
+        for d in sessions_in(repo):
+            if not SESSION_DIR.match(d.name) or d.is_symlink():
+                continue
+            try:
+                s = json.loads((d / "state.json").read_text())
+                if not isinstance(s, dict):
+                    continue
+                if session_live(s, now, lambda p: p in snap):
+                    live.append(_row(repo, d, s, True, now))
+                elif want_history and resumable(s, home):
+                    row = _row(repo, d, s, False, now)
+                    root = (s.get("nodes") or {}).get("root")
+                    e = root.get("ended") if isinstance(root, dict) else None
+                    if not isinstance(e, (int, float)) or isinstance(e, bool):
+                        e = last_update(s, d)
+                    if e == float("inf"):
+                        e = 0
+                    ended.append({
+                        "id": str(d), "session": s.get("session_id"),
+                        "name": row["name"], "repo": str(repo), "repoName": repo.name,
+                        "endedAt": e, "line": row["line"]})
+            except (OSError, ValueError, AttributeError, TypeError):
+                continue            # a hand-edited ledger must not empty the rail
+    live.sort(key=lambda r: (not r["needsInput"], -(r["updated"] or 0)))
+    ended.sort(key=lambda r: -r["endedAt"])
+    return live, ended
 
 
 def all_orchestrations(extra=None):
-    # One process snapshot per poll: sessions killed without SessionEnd keep
-    # a pid forever, so a `ps` per session grows with every one of them.
-    snap = proc.claude_pids()
-    out = []
-    for repo in repos(extra):
-        for d in sessions_in(repo):
-            try:
-                row = summarise(repo, d, is_claude=lambda p: p in snap)
-            except (AttributeError, TypeError, ValueError):
-                row = None          # a hand-edited ledger must not empty the rail
-            if row:
-                out.append(row)
-    out.sort(key=lambda r: (not r["needsInput"], -r["live"], -(r["updated"] or 0)))
-    return out
+    """The rail: live sessions only, needs-you first, then newest update."""
+    return _scan(extra, want_history=False)[0]
+
+
+def history(extra=None, now=None, home=None):
+    """Ended sessions that can still be resumed, newest first."""
+    return _scan(extra, now, home)[1]
 
 
 def state_by_id(sid):
@@ -561,10 +658,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(served_state(data, time.time()), default=str))
 
         if u.path == "/api/orchestrations":
+            rail, ended = _scan(self.root)
             return self._send(200, json.dumps(
-                {"orchestrations": all_orchestrations(self.root),
+                {"orchestrations": rail, "historyCount": len(ended),
                  "repos": [{"path": str(r), "name": r.name} for r in repos(self.root)]},
                 default=str))
+
+        if u.path == "/api/history":
+            return self._send(200, json.dumps({"history": history(self.root)}, default=str))
 
         if u.path == "/api/stream":
             self.send_response(200)

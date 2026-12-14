@@ -1033,19 +1033,19 @@ def stale_flag_case():
           live_row and live_row["needsInput"] is True and live_row["liveSession"] is True, live_row)
 
     roots = Path(tempfile.mkdtemp(prefix="maestro-roots-"))
-    for name, sid in (("alpha", "flag2222-0000-0000-0000-000000000000"),
-                      ("beta", "flag3333-0000-0000-0000-000000000000")):
+    for name, sid in (("alpha", "aaaa2222-0000-0000-0000-000000000000"),
+                      ("beta", "bbbb3333-0000-0000-0000-000000000000")):
         repo = roots / name
         (repo / ".claude").mkdir(parents=True)
         Conductor(PLUGIN, repo, sid).fire(hook_event_name="SessionStart", source="startup")
-    bad = roots / "beta" / ".claude" / "maestro" / "flag3333" / "state.json"
+    bad = roots / "beta" / ".claude" / "maestro" / "bbbb3333" / "state.json"
     st = json.loads(bad.read_text())
     st["pid"] = [1]                                  # hand-edited
     bad.write_text(json.dumps(st))
-    mangled = roots / "gamma" / ".claude" / "maestro" / "flag4444"
+    mangled = roots / "gamma" / ".claude" / "maestro" / "cccc4444"
     mangled.mkdir(parents=True)
     (mangled / "state.json").write_text('{"nodes": ["not", "a", "dict"]}')
-    odd = roots / "delta" / ".claude" / "maestro" / "flag5555"
+    odd = roots / "delta" / ".claude" / "maestro" / "dddd5555"
     odd.mkdir(parents=True)
     (odd / "state.json").write_text('{"nodes": {}, "updated": "yesterday"}')
     snaps, real_pids, real_roots = [], getattr(proc, "claude_pids", None), os.environ.get("MAESTRO_ROOTS")
@@ -1070,12 +1070,13 @@ def stale_flag_case():
     check("all_orchestrations takes one claude_pids snapshot per call", snaps == [1], (snaps, rows))
     check("and spawns no ps per session", not spawned, spawned)
     check("the snapshot decides liveness", by_repo.get("alpha", {}).get("liveSession") is True, by_repo)
-    check("a ledger with a malformed pid is listed as not live, not an error",
-          by_repo.get("beta", {}).get("liveSession") is False, rows)
+    check("a ledger with a malformed pid is not live, so not on the rail, and not an error",
+          isinstance(rows, list) and "beta" not in by_repo, rows)
     check("a ledger that cannot be summarised is skipped, the rest still listed",
-          "gamma" not in by_repo and {"alpha", "beta"} <= set(by_repo), sorted(by_repo))
+          "gamma" not in by_repo and "alpha" in by_repo, sorted(by_repo))
+    delta_row = board.summarise(roots / "delta", odd, is_claude=lambda p: False)
     check("a non-numeric `updated` does not break the rail's sort",
-          isinstance(by_repo.get("delta", {}).get("updated"), float), by_repo.get("delta"))
+          isinstance(delta_row.get("updated"), float), delta_row)
 
 
 def post_guard_case():
