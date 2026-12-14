@@ -423,6 +423,32 @@ for i, bad in enumerate((0, -1, -5e300)):
     raw(ws22, f"d{i:07x}", "sid" + str(i), bad, mtime=old)
 check("an updated of 0 or below is doubt, not an age", retention.plan(ws22, now, is_claude=alive, home=home) == [])
 
+# addendum round 2: nosessio ages like any ledger
+ws23 = new_ws(tmp, "ws23"); d23 = raw(ws23, "nosessio", MISSING, now - 5)
+check("a fresh nosessio with no pid is kept", retention.plan(ws23, now, is_claude=alive, home=home) == [])
+st23 = json.loads((d23 / "state.json").read_text()); st23["pid"] = None
+(d23 / "state.json").write_text(json.dumps(st23))
+check("a fresh nosessio with pid null is kept", retention.plan(ws23, now, is_claude=alive, home=home) == [])
+st23["updated"] = old; (d23 / "state.json").write_text(json.dumps(st23))
+check("an old nosessio with pid null is pruned", [e["action"] for e in retention.plan(ws23, now, is_claude=alive, home=home)] == ["delete"])
+
+# an impossibly early time is doubt (earlier than 2020-01-01)
+check("the earliest believable time is named", retention.MIN_PLAUSIBLE_TIME == 1577836800)
+ws24 = new_ws(tmp, "ws24")
+for i, bad in enumerate((1.0, 5e-324, 1577836799)):
+    raw(ws24, f"e{i:07x}", "sid" + str(i), bad, mtime=old)
+d24 = raw(ws24, "e0000009", "sidm", 1.0); st = json.loads((d24 / "state.json").read_text()); del st["updated"]
+(d24 / "state.json").write_text(json.dumps(st)); os.utime(d24 / "state.json", (1.0, 1.0))
+check("an updated before 2020, or an mtime that early, is doubt", retention.plan(ws24, now, is_claude=alive, home=home) == [])
+ws24b = new_ws(tmp, "ws24b"); raw(ws24b, "e000000a", "sidr", 1577836800 + 86400)
+check("a real old time is still an age", [e["action"] for e in retention.plan(ws24b, now, is_claude=alive, home=home)] == ["delete"])
+
+# an id that cannot be searched is doubt in a hex folder
+ws25 = new_ws(tmp, "ws25")
+for i, odd in enumerate(("abc def", "abc\n", "a/b", "*")):
+    raw(ws25, f"f{i:07x}", odd, old)
+check("a hex folder whose session id cannot be searched is kept", retention.plan(ws25, now, is_claude=alive, home=home) == [])
+
 # CLI
 parent = tmp / "parent"; parent.mkdir()
 ws2 = new_ws(parent, "repo2")

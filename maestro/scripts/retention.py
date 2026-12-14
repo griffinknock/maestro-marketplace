@@ -37,6 +37,9 @@ MAESTRO_FILES = ("events.jsonl", "state.json", "meta.json", "question.json",
                  "recheck.json", "caffeinate.pid", ".llm-last", "verdict.txt",
                  ".lock", ".recheck.lock")
 EVENTS_TTL = 7 * 86400
+# No Maestro ledger is older than this (2020-01-01T00:00:00Z). A time before it
+# was edited or corrupted; it is doubt, never an age.
+MIN_PLAUSIBLE_TIME = 1577836800
 # A Maestro session folder is named for the first 8 characters of a session id
 # (or "nosessio" when a hook call had none). Anything else under
 # .claude/maestro is the user's own and is never considered.
@@ -106,8 +109,8 @@ def _live(state, now, d, is_claude, name=""):
         if r:
             return True
     sid = state.get("session_id")
-    if not isinstance(sid, str) or not sid:
-        return False if name == "nosessio" else None
+    if (not isinstance(sid, str) or not sid) and name != "nosessio":
+        return None
     root = (state.get("nodes") or {}).get("root")
     if isinstance(root, dict) and root.get("status") == "done":
         return False
@@ -230,8 +233,8 @@ def last_update(state, d):
 
 def _updated_in_doubt(state):
     """True when the ledger has an `updated` key that is not a finite real
-    number above zero (a bool, a string, NaN, an infinity, zero, a negative, an
-    integer too large for a float, a list...). That is doubt, never age: the folder is kept. Only a
+    number from 2020 on (a bool, a string, NaN, an infinity, zero, a negative,
+    a time before MIN_PLAUSIBLE_TIME, an integer too large for a float, a list...). That is doubt, never age: the folder is kept. Only a
     ledger with no `updated` key at all may age by its file's mtime."""
     if "updated" not in state:
         return False
@@ -239,7 +242,7 @@ def _updated_in_doubt(state):
     if not isinstance(u, (int, float)) or isinstance(u, bool):
         return True
     try:
-        return not (math.isfinite(float(u)) and float(u) > 0)
+        return not (math.isfinite(float(u)) and float(u) >= MIN_PLAUSIBLE_TIME)
     except (OverflowError, ValueError):
         return True
 
@@ -308,6 +311,11 @@ def plan(repo, now, is_claude=None, home=None):
         state = _read_state(d)
         if state is None or _updated_in_doubt(state):
             continue
+        sid = state.get("session_id")
+        if name != "nosessio" and not (isinstance(sid, str) and _SAFE_ID.fullmatch(sid)):
+            continue                # an id that cannot be searched for: doubt
+        if "updated" not in state and last_update(state, d) < MIN_PLAUSIBLE_TIME:
+            continue                # an impossibly early mtime: doubt
         try:
             if cur is not None and d.resolve() == cur:
                 continue
