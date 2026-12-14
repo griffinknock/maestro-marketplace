@@ -743,6 +743,43 @@ check("an empty history says so", "No sessions to resume." in html and "Couldn't
 check("history rows are buttons with a name", "'aria-label','Resume '+h.name" in html and "m=document.createElement('button')" in html
       and "r.onclick" not in html)
 
+
+def body_of(start):
+    """The page's source from `start` to the next line that is only `}` or `};`."""
+    i = html.find(start)
+    if i < 0:
+        return ""
+    j = min((k for k in (html.find("\n}\n", i), html.find("\n};\n", i)) if k >= 0), default=len(html))
+    return html[i:j]
+
+
+resume_click = html[html.find("b.onclick=async e=>{"):html.find("r.append(m,b);")]
+check("C: Resume marks its row busy before the request",
+      "RESUMED.set(h.id,Date.now())" in resume_click and "fetch('/api/resume'" in resume_click
+      and resume_click.index("RESUMED.set(h.id,Date.now())") < resume_click.index("fetch('/api/resume'"), resume_click)
+check("C: and clears the mark when the request fails",
+      "RESUMED.delete(h.id)" in resume_click, resume_click)
+poll = body_of("async function pollQuestion(){")
+guard_at = poll.find("if(CURRENT!==qid) return;")
+check("C: a question is fetched into a local and assigned only after the late-answer guard",
+      guard_at > 0 and "QUESTION=" not in poll[:guard_at] and "QUESTION=q;" in poll[guard_at:], poll)
+hist_fn = body_of("async function loadHist(){")
+sig_at = hist_fn.find("sig=")
+check("C: History's redraw signature holds each row's rendered age",
+      sig_at > 0 and "hAge(h.endedAt)" in hist_fn[sig_at:hist_fn.find("if(sig===HISTSIG)")], hist_fn[:400])
+title_fn = body_of("function setTitle(){")
+check("C: the tab title carries the mark when any rail row needs you",
+      "ORCS.some(o=>o.needsInput)" in title_fn and "✋ Maestro — needs you" in title_fn, title_fn)
+rail_fn = body_of("async function loadRail(){")
+check("C: the rail sets the tab title on every poll", "setTitle();" in rail_fn, rail_fn[:300])
+check("C: no other code sets the tab title", html.count("document.title=") == html.count("document.title=t"),
+      html.count("document.title="))
+check("C: a selected session that leaves the rail is kept on screen, as if picked",
+      "CURRENT=null;" not in rail_fn and "PICKED=CURRENT;" in rail_fn and "showCurrent(true)" in rail_fn, rail_fn)
+show_fn = body_of("function showCurrent(fallback){")
+check("C: and the page falls back to the first rail item only if its state cannot be loaded",
+      "if(fallback)" in show_fn and "ORCS[0].id" in show_fn, show_fn)
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} failed: {FAILURES}")

@@ -596,17 +596,22 @@ music(); setInterval(()=>music(),6000);
 
 /* ── question takeover ──────────────────────────────────────── */
 let notified=null;
+// The tab title carries the mark while the question on screen, or any session
+// on the rail, needs you. Only the question on screen raises a notification.
+function setTitle(){
+  const t=(QUESTION||ORCS.some(o=>o.needsInput))?'✋ Maestro — needs you':'Maestro — agent board';
+  if(document.title!==t) document.title=t;
+}
 async function pollQuestion(){
-  QUESTION=null;
-  const qid=CURRENT;
+  const qid=CURRENT; let q=null;
   if(qid){
-    try{const q=await (await fetch('/api/question?id='+encodeURIComponent(qid))).json(); QUESTION=q&&q.question?q:null;}
-    catch(e){QUESTION=null;}
+    try{const a=await (await fetch('/api/question?id='+encodeURIComponent(qid))).json(); q=a&&a.question?a:null;}
+    catch(e){q=null;}
     if(CURRENT!==qid) return;   // a late answer for a session no longer shown
   }
+  QUESTION=q;
   const box=$('#ask');
-  if(!QUESTION){box.classList.remove('up');notified=null;
-    if(document.title!=='Maestro — agent board')document.title='Maestro — agent board';return;}
+  if(!QUESTION){box.classList.remove('up');notified=null;setTitle();return;}
   box.classList.add('up');
   $('#askQ').textContent=QUESTION.question;
   $('#askWhy').textContent=QUESTION.why||'';
@@ -633,15 +638,17 @@ async function pollQuestion(){
         new Notification('Maestro needs your call',{body:QUESTION.question,tag:'maestro-q'});
       else if(Notification.permission!=='denied') Notification.requestPermission();
     }catch(e){}
-    document.title='✋ Maestro — needs you';
   }
+  setTitle();
 }
 $('#askDismiss').onclick=async()=>{
   if(!CURRENT) return;
+  const id=CURRENT;
   $('#ask').classList.remove('up');QUESTION=null;notified=null;
-  document.title='Maestro — agent board';
+  const o=ORCS.find(x=>x.id===id); if(o) o.needsInput=false;
+  setTitle();
   try{await fetch('/api/dismiss',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({id:CURRENT})});}catch(e){}
+    body:JSON.stringify({id})});}catch(e){}
 };
 pollQuestion(); setInterval(pollQuestion,2500);
 
@@ -894,7 +901,9 @@ let PICKED=null, PICKNAME='', HISTN=0;   // PICKED: a session opened from Histor
 async function loadRail(){
   let d;
   try{ d = await (await fetch('/api/orchestrations')).json(); }catch(e){ return; }
+  const was=ORCS.find(o=>o.id===CURRENT);   // the row on screen, as of the last poll
   ORCS = d.orchestrations||[]; REPOS = d.repos||[]; HISTN = d.historyCount||0;
+  setTitle();
   const list=$('#railList'); list.innerHTML='';
   const hb=$('#histBtn'); hb.textContent=`History (${HISTN})`; hb.style.display=HISTN?'':'none';
   if($('main').classList.contains('hist')){ if(!HISTN) showHist(false); else loadHist(); }
@@ -904,10 +913,15 @@ async function loadRail(){
     const a=$('#seeHist'); if(a) a.onclick=e=>{e.preventDefault();showHist(true);};
   }
   // Keep the chosen session; else first on the rail (the API sorts needs-you first).
-  const prev=CURRENT;
-  if(CURRENT && CURRENT!==PICKED && !ORCS.some(o=>o.id===CURRENT)) CURRENT=null;
+  // One that just left the rail (it ended) stays on screen, as if picked from
+  // History, so its header reads "ended …".
+  const prev=CURRENT; let left=false;
+  if(CURRENT && CURRENT!==PICKED && !ORCS.some(o=>o.id===CURRENT)){
+    PICKED=CURRENT; PICKNAME=was?was.name:''; left=true;
+  }
   if(!CURRENT && ORCS.length) CURRENT=ORCS[0].id;
   if(CURRENT!==prev) showCurrent();
+  else if(left) showCurrent(true);
   ORCS.forEach(o=>{
     const b=document.createElement('button');
     b.className=`orc c-${o.color}`+(o.id===CURRENT?' sel':'');
@@ -941,14 +955,18 @@ async function renameOrc(o){
 }
 
 // Point the stream and the page at CURRENT; with none, show the empty state.
-function showCurrent(){
+// `fallback`: CURRENT just left the rail. If its state can no longer be
+// loaded, show the first session on the rail instead.
+function showCurrent(fallback){
   connect(); pollQuestion();
   if(!CURRENT){ render({empty:true}); return; }
   const id=CURRENT;
   fetch('/api/state?id='+encodeURIComponent(id))
     .then(r=>{ if(!r.ok) throw 0; return r.json(); })
-    .then(s=>{ if(CURRENT===id) render(s,true); })
-    .catch(()=>{ if(CURRENT===id) render({empty:true}); });
+    .then(s=>{ if(CURRENT!==id) return; if(fallback&&(!s||s.empty)) throw 0; render(s,true); })
+    .catch(()=>{ if(CURRENT!==id) return;
+      if(fallback){ PICKED=null; PICKNAME=''; CURRENT=ORCS.length?ORCS[0].id:null; showCurrent(); loadRail(); }
+      else render({empty:true}); });
 }
 function curName(){ const o=ORCS.find(x=>x.id===CURRENT); return o?o.name:(CURRENT===PICKED?PICKNAME:''); }
 // Whole units, for History: minutes under an hour, hours under 48, else days.
@@ -977,7 +995,7 @@ async function loadHist(){
     rows=(await x.json()).history||[];
   }catch(e){ rows=null; }
   const busy=id=>Date.now()-(RESUMED.get(id)||0)<20000;
-  sig=rows===null?'failed':JSON.stringify([rows.map(h=>[h.id,h.name,h.repoName,h.endedAt,h.line]),
+  sig=rows===null?'failed':JSON.stringify([rows.map(h=>[h.id,h.name,h.repoName,h.endedAt,h.line,hAge(h.endedAt)]),
     rows.filter(h=>busy(h.id)).map(h=>h.id)]);
   if(sig===HISTSIG) return;
   HISTSIG=sig;
@@ -996,15 +1014,20 @@ async function loadHist(){
     if(busy(h.id)){ b.disabled=true; b.textContent='Resuming\u2026'; }
     else b.textContent='Resume';
     b.onclick=async e=>{
-      e.stopPropagation(); b.disabled=true;
+      e.stopPropagation(); b.disabled=true; b.textContent='Resuming\u2026';
+      // Marked before the request, so a list redrawn while it is in flight
+      // draws this row busy too; the mark is cleared if it fails.
+      RESUMED.set(h.id,Date.now());
+      const failed=msg=>{ RESUMED.delete(h.id); toast(msg,4000); b.disabled=false; b.textContent='Resume';
+        HISTSIG=null; if($('main').classList.contains('hist')) loadHist(); };
       try{
         const x=await fetch('/api/resume',{method:'POST',
           headers:{'Content-Type':'application/json'},body:JSON.stringify({id:h.id})});
         const d=await x.json().catch(()=>({}));
         if(x.ok&&d.ok){ RESUMED.set(h.id,Date.now()); toast('Resuming in a new terminal tab'); HISTSIG=null; loadHist();
           setTimeout(()=>{ if($('main').classList.contains('hist')) loadHist(); },20500); }
-        else{ toast(d.error||'resume failed',4000); b.disabled=false; }
-      }catch(err){ toast('resume failed',4000); b.disabled=false; }
+        else failed(d.error||'resume failed');
+      }catch(err){ failed('resume failed'); }
     };
     r.append(m,b);
     v.append(r);
