@@ -3,10 +3,12 @@
 
   python3 board.py [--port 7717] [--no-open] [--lan] [project_dir]
 
-Serves the dashboard, the current session's state.json, and any screenshots the
+Serves the dashboard, each watched session's state.json, and any screenshots the
 visual-reviewer produced. Binds to 127.0.0.1 by default; `--lan` also listens on
-the local network so a phone or iPad can reach it. Read-only apart from the
-music transport.
+the local network so a phone or iPad can reach it. Every GET only reads. Every
+route that changes something (spawn, resume, rename, dismiss a question, the
+music transport) is a POST, answered only for a same-origin JSON request from
+loopback: read-only to every other device and every other web page.
 """
 import argparse
 import fcntl
@@ -181,14 +183,52 @@ def repos(extra=None):
 
 
 def sessions_in(repo):
+    """Folders under <repo>/.claude/maestro holding a state.json, newest first.
+    Each one's time is read once, as it is listed: a ledger deleted mid-poll
+    is left out, never an error."""
     base = repo / ".claude" / "maestro"
-    if not base.is_dir():
+    try:
+        if not base.is_dir():
+            return []
+        entries = list(base.iterdir())
+    except OSError:
         return []
     out = []
-    for d in base.iterdir():
-        if d.is_dir() and (d / "state.json").is_file():
-            out.append(d)
-    return sorted(out, key=lambda d: (d / "state.json").stat().st_mtime, reverse=True)
+    for d in entries:
+        try:
+            if d.is_dir() and (d / "state.json").is_file():
+                out.append((d, (d / "state.json").stat().st_mtime))
+        except OSError:
+            continue
+    return [d for d, _ in sorted(out, key=lambda x: x[1], reverse=True)]
+
+
+# History's transcript lookup, remembered per session folder while its
+# state.json is unchanged: the rail polls every few seconds, and a ledger with
+# no recorded transcript costs a listing of every project folder.
+RESUMABLE_TTL = 60.0
+_RESUMABLE = {}
+_RESUMABLE_LOCK = threading.Lock()
+
+
+def _resumable_cached(d, state, home=None):
+    """resumable(state, home), remembered for RESUMABLE_TTL seconds, keyed by
+    the folder and its state.json mtime."""
+    try:
+        m = os.stat(Path(d) / "state.json").st_mtime_ns
+    except (OSError, ValueError):
+        return resumable(state, home)
+    key, t = (str(d), str(home)), time.monotonic()
+    with _RESUMABLE_LOCK:
+        hit = _RESUMABLE.get(key)
+    if hit and hit[0] == m and t - hit[2] < RESUMABLE_TTL:
+        return hit[1]
+    v = resumable(state, home)
+    with _RESUMABLE_LOCK:
+        if len(_RESUMABLE) > 4096:
+            _RESUMABLE.clear()
+        _RESUMABLE[key] = (m, v, t)
+    return v
 
 
 def meta_of(d):
@@ -443,7 +483,7 @@ def _scan(extra=None, now=None, home=None, want_history=True):
                 if v is True:
                     live.append(_row(repo, d, s, True, now))
                 elif (v is False and want_history and judge is not None
-                      and isinstance(sid, str) and sid and resumable(s, home)):
+                      and isinstance(sid, str) and sid and _resumable_cached(d, s, home)):
                     row = _row(repo, d, s, False, now)
                     root = (s.get("nodes") or {}).get("root")
                     e = _finite(root.get("ended") if isinstance(root, dict) else None)
@@ -503,6 +543,27 @@ WARP_COLOR = {"blue": "blue", "emerald": "green", "amber": "yellow",
               "violet": "magenta", "red": "red", "zinc": "white"}
 
 
+_TOML_ESC = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n",
+             "\f": "\\f", "\r": "\\r"}
+
+
+def toml_str(s):
+    """`s` as a TOML basic string: a quote, a backslash and control characters
+    escaped, everything else (an emoji included) written as itself. JSON's
+    surrogate-pair escapes for a character outside the Basic Multilingual Plane
+    are not valid TOML."""
+    out = []
+    for ch in str(s):
+        o = ord(ch)
+        if ch in _TOML_ESC:
+            out.append(_TOML_ESC[ch])
+        elif o < 0x20 or o == 0x7F:
+            out.append(f"\\u{o:04X}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 def slugify(name):
     out = "".join(c if (c.isalnum() or c in "-_") else "-" for c in str(name).lower())
     return ("maestro-" + out.strip("-"))[:60] or "maestro-session"
@@ -560,22 +621,22 @@ def spawn_warp(repo, prompt, title=None, color="blue", new_window=False, env=Non
     d = proc.warp_tab_configs()
     cmd = claude_command(prompt, env, args=args)
     toml = [
-        f'name = {json.dumps(str(title or Path(repo).name))}',
-        f'color = {json.dumps(WARP_COLOR.get(color, "blue"))}',
-        f'title = {json.dumps(str(title or Path(repo).name))}',
+        f'name = {toml_str(title or Path(repo).name)}',
+        f'color = {toml_str(WARP_COLOR.get(color, "blue"))}',
+        f'title = {toml_str(title or Path(repo).name)}',
         "",
         "[[panes]]",
         'id = "main"',
         'type = "terminal"',
-        f'directory = {json.dumps(str(repo))}',
-        f'commands = [{json.dumps(cmd)}]',
+        f'directory = {toml_str(repo)}',
+        f'commands = [{toml_str(cmd)}]',
         "is_focused = true",
         "",
     ]
     try:
         d.mkdir(parents=True, exist_ok=True)
-        (d / f"{slug}.toml").write_text("\n".join(toml))
-    except OSError as e:
+        (d / f"{slug}.toml").write_text("\n".join(toml), encoding="utf-8")
+    except (OSError, UnicodeError) as e:
         return {"ok": False, "error": f"could not write tab config: {e}"}
     uri = f"warp://tab_config/{slug}" + ("?new_window=true" if new_window else "")
     try:
@@ -1162,8 +1223,9 @@ def main():
             subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "2", others[0][0]])
         elif others:
             print("  (brew install qrencode to get a scannable code here)")
-        print("\n  Read-only, except the music transport. Anyone on this network can\n"
-              "  see the board while it is bound this way.")
+        print("\n  Read-only from other devices: spawning, resuming, renaming, dismissing\n"
+              "  a question and the music transport work only from this Mac. Anyone on\n"
+              "  this network can see the board while it is bound this way.")
 
     if not a.no_open:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()

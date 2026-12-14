@@ -605,6 +605,119 @@ finally:
     board.spawn = real_spawn
     board.proc.claude_pids = lambda: {111}
 
+# ── B3: smaller server fixes ──
+# a state.json deleted between the listing and the sort does not fail the poll
+race_root = Path(tempfile.mkdtemp(prefix="maestro-history-race-"))
+race_repo = race_root / "racy"
+(race_repo / ".git").mkdir(parents=True)
+for sid in ("ab12ab01-0000-0000-0000-000000000000", "ab12ab02-0000-0000-0000-000000000000"):
+    rd = race_repo / ".claude" / "maestro" / sid[:8]
+    rd.mkdir(parents=True)
+    (rd / "state.json").write_text(json.dumps({"session_id": sid, "cwd": str(race_repo), "updated": now, "pid": 111,
+                                               "nodes": {"root": {"id": "root", "status": "idle"}}}))
+victim = race_repo / ".claude" / "maestro" / "ab12ab01" / "state.json"
+victim_text = victim.read_text()
+real_is_file = Path.is_file
+
+
+def racing_is_file(self, *a, **k):
+    r = real_is_file(self, *a, **k)
+    if r and self == victim:
+        self.unlink()                       # gone right after it was seen
+    return r
+
+
+got_race = []
+for call in (lambda: [d.name for d in board.sessions_in(race_repo)],
+             lambda: [r["session"][:8] for r in board.all_orchestrations(race_root)]):
+    victim.write_text(victim_text)
+    Path.is_file = racing_is_file
+    try:
+        got_race.append(call())
+    except Exception as e:
+        got_race.append(f"raised {type(e).__name__}: {e}")
+    finally:
+        Path.is_file = real_is_file
+check("B3: a state.json deleted mid-poll does not fail the listing or the rail",
+      got_race == [["ab12ab02"], ["ab12ab02"]], got_race)
+
+# the resumable verdict is cached per folder and state.json mtime
+cache_root = Path(tempfile.mkdtemp(prefix="maestro-history-cache-"))
+cache_home = Path(tempfile.mkdtemp(prefix="maestro-history-cachehome-"))
+(cache_root / "c" / ".git").mkdir(parents=True)
+CS = "cace0001-0000-0000-0000-000000000000"
+cdir = cache_root / "c" / ".claude" / "maestro" / CS[:8]
+cdir.mkdir(parents=True)
+(cache_home / ".claude" / "projects" / "some-other-folder").mkdir(parents=True)
+(cache_home / ".claude" / "projects" / "some-other-folder" / f"{CS}.jsonl").write_text("{}\n")
+(cdir / "state.json").write_text(json.dumps({"session_id": CS, "cwd": "/not/where/it/ran", "updated": now - 100,
+                                             "pid": 222, "nodes": {"root": {"id": "root", "status": "done"}}}))
+scans.clear()
+os.scandir = counting_scandir
+try:
+    h1 = board._scan(cache_root, home=cache_home)[1]
+    h2 = board._scan(cache_root, home=cache_home)[1]
+    after_two = len(scans)
+    os.utime(cdir / "state.json", (now - 50, now - 50))
+    board._scan(cache_root, home=cache_home)
+    after_touch = len(scans)
+finally:
+    os.scandir = real_scandir
+check("B3: two consecutive _scan calls list the projects folder once",
+      after_two == 1 and [x["session"] for x in h1] == [x["session"] for x in h2] == [CS], (after_two, h1, h2))
+check("B3: a changed state.json is looked up again", after_touch == 2, after_touch)
+
+# Warp's tab config is TOML a parser accepts, whatever the title and folder hold;
+# and a resume's args reach both terminals' command lines
+if sys.platform == "darwin":
+    import tomllib
+    tab_dir = Path(tempfile.mkdtemp(prefix="maestro-history-tabs-"))
+    weird_title = 'ship \U0001F680 "it" C:\\path\nnext line'
+    weird_dir = Path(tempfile.mkdtemp(prefix="maestro-history-weird-")) / 'repo \U0001F3B8 "q" back\\slash\nnl'
+    weird_dir.mkdir()
+    RSID = "abcd9999-0000-0000-0000-000000000000"
+    ran = []
+    saved = {k: os.environ.get(k) for k in ("MAESTRO_WARP_TAB_CONFIGS", "MAESTRO_TERMINAL")}
+    real_sub_run, real_bin = board.subprocess.run, board.claude_bin
+    board.subprocess.run = lambda argv, **k: (ran.append(argv), types.SimpleNamespace(returncode=0, stderr="", stdout=""))[1]
+    board.claude_bin = lambda: "/opt/test/bin/claude"
+    os.environ["MAESTRO_WARP_TAB_CONFIGS"] = str(tab_dir)
+    try:
+        os.environ["MAESTRO_TERMINAL"] = "warp"
+        res_w = board.spawn(weird_dir, None, title=weird_title, slug=f"resume-{RSID[:8]}", args=["--resume", RSID])
+        try:
+            cfg = tomllib.loads((tab_dir / f"maestro-resume-{RSID[:8]}.toml").read_text(encoding="utf-8"))
+        except Exception as e:
+            cfg = {"error": f"{type(e).__name__}: {e}"}
+        os.environ["MAESTRO_TERMINAL"] = "ghostty"
+        res_g = board.spawn(weird_dir, None, title="t", slug=f"resume-{RSID[:8]}", args=["--resume", RSID])
+    finally:
+        board.subprocess.run, board.claude_bin = real_sub_run, real_bin
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    pane = (cfg.get("panes") or [{}])[0]
+    check("B3: the Warp tab config parses as TOML with an emoji, a quote, a backslash and a newline",
+          cfg.get("title") == weird_title and cfg.get("name") == weird_title
+          and pane.get("directory") == str(weird_dir), cfg)
+    check("B3: a resume's args reach Warp's commands line",
+          res_w.get("terminal") == "warp" and pane.get("commands") == [f"claude --resume {RSID}"], (res_w, pane))
+    script = next((a[2] for a in ran if a[:2] == ["osascript", "-e"]), "")
+    check("B3: and Ghostty's command string",
+          res_g.get("terminal") == "ghostty"
+          and f'set command of cfg to "/opt/test/bin/claude --resume {RSID}"' in script, (res_g, script))
+    check("B3: no prompt is typed into a resumed Ghostty tab", "initial input" not in script, script)
+else:
+    print("  (B3 terminal checks skipped: the spawners are macOS only)")
+
+board_src = (PLUGIN / "board.py").read_text()
+check("B3: the module docstring no longer says the board is read-only apart from music",
+      "Read-only apart from" not in board.__doc__ and "loopback" in board.__doc__, board.__doc__)
+check("B3: nor does the --lan banner", "Read-only, except the music transport" not in board_src
+      and "this Mac" in board_src.split("def main():", 1)[1])
+
 html = (REPO / "maestro" / "dashboard" / "index.html").read_text()
 check("B1: the page dismisses with a JSON POST",
       "fetch('/api/dismiss',{method:'POST',headers:{'Content-Type':'application/json'}" in html)
