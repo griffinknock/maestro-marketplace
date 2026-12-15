@@ -912,19 +912,24 @@ you want repo-scoped lessons shared with the team.
   process or status say. **Ended, still resumable:** loses only its
   `events.jsonl`, 7 days after its last update.
 - **Never:** a live session; the session `current` points to (matched as the
-  folder itself, however its path is spelled); a ledger written on another
-  machine. Each session records its host when it starts, and a ledger naming
-  another host is left alone (one written before hosts were recorded is judged
-  as before).
+  folder itself, however its path is spelled: through a link, in another
+  Unicode form, or with `..`, each `..` stepping back from wherever the name
+  before it led, as the system reads paths); a ledger written on another
+  machine. Each session records a random id for the machine it runs on, kept
+  in `maestro-machine-id` in the Claude config folder (`$CLAUDE_CONFIG_DIR`
+  when set, else `~/.claude`) and created at the first session start. A ledger
+  naming another machine's id, or a value that is not an id, is left alone; if
+  this machine's id cannot be read, every ledger that names one is kept; a
+  ledger with no id (written before ids were recorded) is judged as before.
 - **When it cannot tell, it keeps:** a process check that cannot answer, a
-  transcript folder it cannot read or find, a transcript recorded outside this
-  machine's Claude config folder (another home, a container, a second config
-  folder), an unreadable or malformed ledger, a missing or malformed session
-  id, an impossible timestamp, a `current` that is not a plain file.
-  Transcripts are looked for at the path the ledger recorded, then under the
-  Claude config folder's `projects/` (`$CLAUDE_CONFIG_DIR` when set, else
-  `~/.claude`); a transcript counts as gone only when it is absent from that
-  `projects/` folder.
+  `projects/` folder (or a folder in it) it cannot read, a `projects/` folder
+  that does not exist, a transcript that is a link, a transcript recorded
+  outside this machine's Claude config folder (another home, a container, a
+  second config folder), an unreadable or malformed ledger, a missing or
+  malformed session id, an impossible timestamp, a `current` that is not a
+  plain file. Transcripts are looked for at the path the ledger recorded, then
+  under the Claude config folder's `projects/`; a transcript counts as gone
+  only when it is absent from that `projects/` folder.
 - **It runs by itself** at a session's start (a fresh start only, not resume,
   clear or compact, and never inside a subagent), in the background, at most
   once a day per repo, for that repo only. The session never waits for it.
@@ -964,11 +969,15 @@ you want repo-scoped lessons shared with the team.
   transport. Each is a loopback-only, same-origin JSON POST.
 - **A session Maestro has deleted cannot be brought back**, and a session whose
   transcript Claude Code has removed leaves History. On a machine with more than
-  one Claude config folder, a transcript in the one the cleanup does not look
-  in is treated as gone when the ledger did not record its path (a recorded
-  path outside that folder is doubt, and the session is kept). If this
-  machine's hostname changes, the cleanup keeps ledgers recorded under the old
-  name as another machine's.
+  one Claude config folder, each holds its own machine id, so the cleanup keeps
+  the ledgers of sessions run under another one as another machine's; for a
+  ledger with no id, a transcript in the config folder the cleanup does not
+  look in is treated as gone when the ledger did not record its path (a
+  recorded path outside that folder is doubt, and the session is kept). If
+  `maestro-machine-id` is deleted or replaced, the cleanup keeps ledgers
+  recorded under the old id as another machine's. A Claude config folder
+  copied to another machine carries its id, and the cleanup then takes the two
+  machines for one.
 - Split-pane agent teams need tmux or iTerm2. In-process mode is the default.
 - **Lessons ledger is tamper-evident, not tamper-proof.** It catches
   accidental or naive edits, not deliberate forgery by code that already has
