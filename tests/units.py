@@ -954,12 +954,12 @@ def stale_flag_case():
     check("no claude ancestor gives None", proc.claude_pid(8, parent_of=chain.get) is None)
 
     now = time.time()
-    live = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
+    live = {"session_id": "s", "nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
     check("a live claude pid is live", board.session_live(live, now, is_claude=lambda p: True))
     check("a dead or reused pid is not", not board.session_live(live, now, is_claude=lambda p: False))
     check("an ended session is not", not board.session_live(
         {**live, "nodes": {"root": {"id": "root", "status": "done"}}}, now, is_claude=lambda p: True))
-    old = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now - 90000}
+    old = {"session_id": "s", "nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now - 90000}
     check("an old ledger with no pid is not", not board.session_live(old, now))
     check("a recent ledger with no pid is", board.session_live({**old, "updated": now - 60}, now))
 
@@ -977,7 +977,7 @@ def stale_flag_case():
     # A process that died with a question open and no SessionEnd.
     qd = Path(tempfile.mkdtemp())
     (qd / "question.json").write_text('{"question": "?"}')
-    st = {"nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
+    st = {"session_id": "s", "nodes": {"root": {"id": "root", "status": "idle"}}, "updated": now, "pid": 4242, "needs_input": True}
     dead = board.served_state(st, now, is_claude=lambda p: False)
     check("a dead session is served without needs_input", dead["needs_input"] is False and dead["liveSession"] is False, dead)
     check("serving does not mutate the state", st["needs_input"] is True and "liveSession" not in st)
@@ -987,6 +987,18 @@ def stale_flag_case():
     check("a live session serves its question",
           board.open_question(qd, st, now, is_claude=lambda p: True) == '{"question": "?"}')
     check("an empty state passes through", board.served_state({"empty": True}, now) == {"empty": True})
+    two = {"session_id": "s", "pid": 4242, "updated": now, "nodes": {
+        "root": {"id": "root", "status": "idle"},
+        "a": {"id": "a", "status": "running"}, "b": {"id": "b", "status": "done"},
+        "c": {"id": "c", "status": "spawning"}}}
+    gone = board.served_state(two, now, is_claude=lambda p: False)
+    check("a dead session serves its running agents as orphaned",
+          [gone["nodes"][k]["status"] for k in "abc"] == ["orphaned", "done", "orphaned"], gone["nodes"])
+    check("serving a dead session leaves the input untouched",
+          [two["nodes"][k]["status"] for k in "abc"] == ["running", "done", "spawning"], two["nodes"])
+    kept = board.served_state(two, now, is_claude=lambda p: True)
+    check("a live session's nodes pass through unchanged",
+          [kept["nodes"][k]["status"] for k in "abc"] == ["running", "done", "spawning"], kept["nodes"])
 
     # A hand-edited pid must not break the rail for every session.
     for bad in ("abc", [1], {"pid": 1}, "4242"):
@@ -1033,19 +1045,21 @@ def stale_flag_case():
           live_row and live_row["needsInput"] is True and live_row["liveSession"] is True, live_row)
 
     roots = Path(tempfile.mkdtemp(prefix="maestro-roots-"))
-    for name, sid in (("alpha", "flag2222-0000-0000-0000-000000000000"),
-                      ("beta", "flag3333-0000-0000-0000-000000000000")):
+    for name, sid in (("alpha", "aaaa2222-0000-0000-0000-000000000000"),
+                      ("beta", "bbbb3333-0000-0000-0000-000000000000")):
         repo = roots / name
         (repo / ".claude").mkdir(parents=True)
         Conductor(PLUGIN, repo, sid).fire(hook_event_name="SessionStart", source="startup")
-    bad = roots / "beta" / ".claude" / "maestro" / "flag3333" / "state.json"
+    bad = roots / "beta" / ".claude" / "maestro" / "bbbb3333" / "state.json"
     st = json.loads(bad.read_text())
     st["pid"] = [1]                                  # hand-edited
     bad.write_text(json.dumps(st))
-    mangled = roots / "gamma" / ".claude" / "maestro" / "flag4444"
+    mangled = roots / "gamma" / ".claude" / "maestro" / "cccc4444"
     mangled.mkdir(parents=True)
-    (mangled / "state.json").write_text('{"nodes": ["not", "a", "dict"]}')
-    odd = roots / "delta" / ".claude" / "maestro" / "flag5555"
+    (mangled / "state.json").write_text(json.dumps(
+        {"session_id": "cccc4444-0000-0000-0000-000000000000", "pid": int(ENV["MAESTRO_CLAUDE_PID"]),
+         "updated": now, "nodes": ["not", "a", "dict"]}))      # live, and raises in the row builder
+    odd = roots / "delta" / ".claude" / "maestro" / "dddd5555"
     odd.mkdir(parents=True)
     (odd / "state.json").write_text('{"nodes": {}, "updated": "yesterday"}')
     snaps, real_pids, real_roots = [], getattr(proc, "claude_pids", None), os.environ.get("MAESTRO_ROOTS")
@@ -1070,12 +1084,17 @@ def stale_flag_case():
     check("all_orchestrations takes one claude_pids snapshot per call", snaps == [1], (snaps, rows))
     check("and spawns no ps per session", not spawned, spawned)
     check("the snapshot decides liveness", by_repo.get("alpha", {}).get("liveSession") is True, by_repo)
-    check("a ledger with a malformed pid is listed as not live, not an error",
-          by_repo.get("beta", {}).get("liveSession") is False, rows)
+    check("a ledger with a malformed pid is not live, so not on the rail, and not an error",
+          isinstance(rows, list) and "beta" not in by_repo, rows)
+    beta_dir = roots / "beta" / ".claude" / "maestro" / "bbbb3333"
+    beta_row = board.summarise(roots / "beta", beta_dir, is_claude=lambda p: True)
+    check("the malformed pid was judged not live, not skipped by an error",
+          beta_row is not None and beta_row["liveSession"] is False, beta_row)
     check("a ledger that cannot be summarised is skipped, the rest still listed",
-          "gamma" not in by_repo and {"alpha", "beta"} <= set(by_repo), sorted(by_repo))
+          "gamma" not in by_repo and "alpha" in by_repo, sorted(by_repo))
+    delta_row = board.summarise(roots / "delta", odd, is_claude=lambda p: False)
     check("a non-numeric `updated` does not break the rail's sort",
-          isinstance(by_repo.get("delta", {}).get("updated"), float), by_repo.get("delta"))
+          isinstance(delta_row.get("updated"), float), delta_row)
 
 
 def post_guard_case():

@@ -3,17 +3,23 @@
 
   python3 board.py [--port 7717] [--no-open] [--lan] [project_dir]
 
-Serves the dashboard, the current session's state.json, and any screenshots the
+Serves the dashboard, each watched session's state.json, and any screenshots the
 visual-reviewer produced. Binds to 127.0.0.1 by default; `--lan` also listens on
-the local network so a phone or iPad can reach it. Read-only apart from the
-music transport.
+the local network so a phone or iPad can reach it. Every GET only reads. Every
+route that changes something (spawn, resume, rename, dismiss a question, the
+music transport) is a POST, answered only for a same-origin JSON request from
+loopback: read-only to every other device and every other web page.
 """
 import argparse
+import fcntl
 import json
+import math
 import mimetypes
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -24,6 +30,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import proc
+from retention import SESSION_DIR, _read_state, last_update, resumable, session_live  # noqa: F401  (board.session_live stays a name)
 
 # ── music ───────────────────────────────────────────────────────────────
 # AppleScript against whichever player is actually running. Silently absent on
@@ -176,14 +183,52 @@ def repos(extra=None):
 
 
 def sessions_in(repo):
+    """Folders under <repo>/.claude/maestro holding a state.json, newest first.
+    Each one's time is read once, as it is listed: a ledger deleted mid-poll
+    is left out, never an error."""
     base = repo / ".claude" / "maestro"
-    if not base.is_dir():
+    try:
+        if not base.is_dir():
+            return []
+        entries = list(base.iterdir())
+    except OSError:
         return []
     out = []
-    for d in base.iterdir():
-        if d.is_dir() and (d / "state.json").is_file():
-            out.append(d)
-    return sorted(out, key=lambda d: (d / "state.json").stat().st_mtime, reverse=True)
+    for d in entries:
+        try:
+            if d.is_dir() and (d / "state.json").is_file():
+                out.append((d, (d / "state.json").stat().st_mtime))
+        except OSError:
+            continue
+    return [d for d, _ in sorted(out, key=lambda x: x[1], reverse=True)]
+
+
+# History's transcript lookup, remembered per session folder while its
+# state.json is unchanged: the rail polls every few seconds, and a ledger with
+# no recorded transcript costs a listing of every project folder.
+RESUMABLE_TTL = 60.0
+_RESUMABLE = {}
+_RESUMABLE_LOCK = threading.Lock()
+
+
+def _resumable_cached(d, state, home=None):
+    """resumable(state, home), remembered for RESUMABLE_TTL seconds, keyed by
+    the folder and its state.json mtime."""
+    try:
+        m = os.stat(Path(d) / "state.json").st_mtime_ns
+    except (OSError, ValueError):
+        return resumable(state, home)
+    key, t = (str(d), str(home)), time.monotonic()
+    with _RESUMABLE_LOCK:
+        hit = _RESUMABLE.get(key)
+    if hit and hit[0] == m and t - hit[2] < RESUMABLE_TTL:
+        return hit[1]
+    v = resumable(state, home)
+    with _RESUMABLE_LOCK:
+        if len(_RESUMABLE) > 4096:
+            _RESUMABLE.clear()
+        _RESUMABLE[key] = (m, v, t)
+    return v
 
 
 def meta_of(d):
@@ -194,21 +239,65 @@ def meta_of(d):
         return {}
 
 
-def session_live(state, now, is_claude=proc.is_claude):
-    """Is this session still running? An ended session is not; one with a
-    recorded pid is live while that pid is still a claude process; an older
-    ledger with no pid counts as live for a day after its last event. A
-    hand-edited pid that is not an integer is not live."""
+def liveness(state, now, is_claude):
+    """True live, False certainly ended, None cannot tell. `is_claude(pid)`
+    answers from one process snapshot (True, False, or None for unknown);
+    `is_claude` itself None means no snapshot could be taken. A session with no
+    id is never live, and one whose root has ended has ended, whatever its pid
+    (after /clear the same process runs a new session). A recorded pid that is
+    not a usable pid, or that the snapshot cannot answer for, is doubt. With no
+    pid recorded, a ledger is live for a day after its last event."""
+    sid = state.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return False
     root = (state.get("nodes") or {}).get("root")
     if isinstance(root, dict) and root.get("status") == "done":
         return False
     pid = state.get("pid")
-    if pid is not None:
-        if not isinstance(pid, int) or isinstance(pid, bool):
-            return False
-        return bool(is_claude(pid))
-    updated = state.get("updated")
-    return isinstance(updated, (int, float)) and now - updated <= 86400
+    if pid is None:
+        return session_live(state, now, lambda p: False)
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0 or is_claude is None:
+        return None
+    r = is_claude(pid)
+    return None if r is None else bool(r)
+
+
+def _snapshot_judge(snap):
+    """An is_claude for liveness() from one claude_pids() snapshot; None when
+    the snapshot could not be taken."""
+    return None if snap is None else (lambda p: p in snap)
+
+
+def _same_folder(a, b):
+    try:
+        sa, sb = os.lstat(a), os.lstat(b)
+    except (OSError, ValueError):
+        return False
+    return (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino)
+
+
+def running_elsewhere(sid, d, roots, now, is_claude):
+    """Is session `sid` live in a session folder of a watched repo other than
+    `d`? True when one is live, None when one records it and cannot be judged,
+    else False. Resuming a session that is running in another folder (it was
+    resumed from another directory) would open a second copy of it."""
+    result = False
+    for r in roots:
+        for other in sessions_in(Path(r)):
+            if not SESSION_DIR.fullmatch(other.name) or other.is_symlink() or _same_folder(other, d):
+                continue
+            try:
+                s = json.loads((other / "state.json").read_text())
+                if not isinstance(s, dict) or s.get("session_id") != sid:
+                    continue
+                v = liveness(s, now, is_claude)
+            except (OSError, ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                continue            # unreadable: it names no session, so it runs none
+            if v is True:
+                return True
+            if v is None:
+                result = None
+    return result
 
 
 def served_state(state, now, is_claude=proc.is_claude):
@@ -220,6 +309,13 @@ def served_state(state, now, is_claude=proc.is_claude):
     out["liveSession"] = session_live(state, now, is_claude)
     if not out["liveSession"]:
         out["needs_input"] = False
+        nodes = state.get("nodes")
+        if isinstance(nodes, dict):
+            # A dead session has no running agents: show the ledger's own word
+            # for a node whose stop never arrived. Copies only; nothing is written.
+            out["nodes"] = {k: ({**n, "status": "orphaned"} if isinstance(n, dict)
+                                and n.get("status") in ("running", "spawning") else n)
+                            for k, n in nodes.items()}
     return out
 
 
@@ -234,6 +330,115 @@ def open_question(d, state, now, is_claude=proc.is_claude):
         return None
 
 
+def _agents(state):
+    """Every node but root, as dicts, in start order. Odd data is dropped."""
+    nodes = state.get("nodes")
+    if not isinstance(nodes, dict):
+        return []
+    out = [n for k, n in nodes.items() if k != "root" and isinstance(n, dict)
+           and n.get("id") != "root"]
+
+    def started(n):
+        v = n.get("started")
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+    return sorted(out, key=started)
+
+
+def _desc(n):
+    v = n.get("description")
+    return v.strip() if isinstance(v, str) else ""
+
+
+def handoff_title(d):
+    """The text after '# Handoff — ' on the first line of this session's
+    handoff file, or None."""
+    fd = None
+    try:
+        fd = os.open(Path(d).parent / "handoffs" / f"{Path(d).name}.md",
+                     os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        line = os.read(fd, 4097).split(b"\n", 1)[0]
+        if len(line) > 4096:
+            return None
+        first = line.decode("utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    prefix = "# Handoff \u2014 "
+    if first.startswith(prefix) and first[len(prefix):].strip():
+        return first[len(prefix):].strip()
+    return None
+
+
+def one_line(state, meta, d, alive):
+    """One line saying what a session is working on, at most 120 characters."""
+    def cap(t):
+        return t if len(t) <= 120 else t[:119] + "\u2026"
+    agents = [n for n in _agents(state) if _desc(n)]
+    latest = _desc(agents[-1]) if agents else ""
+    if alive:
+        running = [_desc(n) for n in agents if n.get("status") in ("running", "spawning")]
+        if running:
+            text = ", ".join(running[:2])
+            if len(running) > 2:
+                text += f" +{len(running) - 2} more"
+            return cap(text)
+        if latest:
+            return cap(latest)
+    else:
+        title = handoff_title(d)
+        if title:
+            return cap(title)
+        if latest:
+            return cap(latest)
+    return "no agents dispatched"
+
+
+def _finite(v):
+    """v as a finite float, or None for anything else (a bool, a string, NaN,
+    an infinity, an integer too large for a float)."""
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (OverflowError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _row(repo, d, s, alive, now):
+    """One rail item for a session already read and judged live or not. A
+    session that is not live shows no running agents and never asks for you."""
+    nodes = [n for n in _agents(s)]
+    running = [n for n in nodes if n.get("status") in ("running", "spawning")] if alive else []
+    m = meta_of(d)
+    q = (d / "question.json").is_file()
+    updated = _finite(s.get("updated"))
+    if not updated:
+        updated = (d / "state.json").stat().st_mtime      # the rail sorts on it
+    depth = [n.get("depth", 0) for n in running]
+    return {
+        "id": str(d), "repo": str(repo), "repoName": repo.name,
+        "session": s.get("session_id"),
+        "name": m["name"].strip() if isinstance(m.get("name"), str) and m["name"].strip() else repo.name,
+        "color": m.get("color") or "blue",
+        "createdAt": m.get("createdAt"),
+        "agents": len(nodes), "live": len(running),
+        "done": sum(1 for n in nodes if n.get("status") == "done"),
+        "failed": sum(1 for n in nodes if n.get("status") == "failed"),
+        "depth": max([x for x in depth if isinstance(x, (int, float))], default=0),
+        "lanes": len({n.get("lane") or n.get("id") for n in nodes}),
+        "liveSession": alive,
+        "needsInput": alive and (bool(s.get("needs_input")) or q),
+        "updated": updated,
+        "conductor": (s.get("nodes") or {}).get("root", {}).get("status"),
+        "line": one_line(s, m, d, alive),
+    }
+
+
 def summarise(repo, d, is_claude=proc.is_claude):
     """One rail item: what it is, who named it, and how it is doing.
     `is_claude` decides liveness; the rail passes one built from a single
@@ -242,47 +447,68 @@ def summarise(repo, d, is_claude=proc.is_claude):
         s = json.loads((d / "state.json").read_text())
     except (OSError, json.JSONDecodeError):
         return None
-    nodes = [n for n in (s.get("nodes") or {}).values() if n.get("id") != "root"]
-    live = [n for n in nodes if n.get("status") in ("running", "spawning")]
-    m = meta_of(d)
-    q = (d / "question.json").is_file()
-    alive = session_live(s, time.time(), is_claude)
-    updated = s.get("updated")
-    if not isinstance(updated, (int, float)) or isinstance(updated, bool) or not updated:
-        updated = (d / "state.json").stat().st_mtime      # the rail sorts on it
-    return {
-        "id": str(d), "repo": str(repo), "repoName": repo.name,
-        "session": s.get("session_id"),
-        "name": m.get("name") or repo.name,
-        "color": m.get("color") or "blue",
-        "createdAt": m.get("createdAt"),
-        "agents": len(nodes), "live": len(live),
-        "done": sum(1 for n in nodes if n.get("status") == "done"),
-        "failed": sum(1 for n in nodes if n.get("status") == "failed"),
-        "depth": max([n.get("depth", 0) for n in live], default=0),
-        "lanes": len({n.get("lane") or n.get("id") for n in nodes}),
-        "liveSession": alive,
-        "needsInput": alive and (bool(s.get("needs_input")) or q),
-        "updated": updated,
-        "conductor": (s.get("nodes") or {}).get("root", {}).get("status"),
-    }
+    now = time.time()
+    return _row(repo, d, s, session_live(s, now, is_claude), now)
+
+
+def _scan(extra=None, now=None, home=None, want_history=True):
+    """Walk every session folder once with one process snapshot: (the live
+    rows, the history rows). History holds only sessions that have certainly
+    ended: none at all without a snapshot, none whose liveness cannot be told,
+    and none whose session id is live (or cannot be judged) in another folder.
+    It needs a transcript lookup per ended session, so it is built only when
+    asked for."""
+    now = time.time() if now is None else now
+    snap = proc.claude_pids()
+    judge = _snapshot_judge(snap)
+    live, ended, busy = [], [], set()
+    for repo in repos(extra):
+        for d in sessions_in(repo):
+            if not SESSION_DIR.fullmatch(d.name) or d.is_symlink():
+                continue
+            try:
+                s = json.loads((d / "state.json").read_text())
+                if not isinstance(s, dict):
+                    continue
+                sid = s.get("session_id")
+            except (OSError, ValueError, RecursionError):
+                continue
+            try:
+                v = liveness(s, now, judge)
+            except (ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                v = None
+            if v is not False and isinstance(sid, str) and sid:
+                busy.add(sid)       # running, or cannot tell: never offered for resume
+            try:
+                if v is True:
+                    live.append(_row(repo, d, s, True, now))
+                elif (v is False and want_history and judge is not None
+                      and isinstance(sid, str) and sid and _resumable_cached(d, s, home)):
+                    row = _row(repo, d, s, False, now)
+                    root = (s.get("nodes") or {}).get("root")
+                    e = _finite(root.get("ended") if isinstance(root, dict) else None)
+                    if e is None:
+                        e = _finite(last_update(s, d)) or 0
+                    ended.append({
+                        "id": str(d), "session": s.get("session_id"),
+                        "name": row["name"], "repo": str(repo), "repoName": repo.name,
+                        "endedAt": e, "line": row["line"]})
+            except (OSError, ValueError, AttributeError, TypeError, ArithmeticError, RecursionError):
+                continue            # a hand-edited ledger must not empty the rail
+    ended = [e for e in ended if e["session"] not in busy]
+    live.sort(key=lambda r: (not r["needsInput"], -(r["updated"] or 0)))
+    ended.sort(key=lambda r: -r["endedAt"])
+    return live, ended
 
 
 def all_orchestrations(extra=None):
-    # One process snapshot per poll: sessions killed without SessionEnd keep
-    # a pid forever, so a `ps` per session grows with every one of them.
-    snap = proc.claude_pids()
-    out = []
-    for repo in repos(extra):
-        for d in sessions_in(repo):
-            try:
-                row = summarise(repo, d, is_claude=lambda p: p in snap)
-            except (AttributeError, TypeError, ValueError):
-                row = None          # a hand-edited ledger must not empty the rail
-            if row:
-                out.append(row)
-    out.sort(key=lambda r: (not r["needsInput"], -r["live"], -(r["updated"] or 0)))
-    return out
+    """The rail: live sessions only, needs-you first, then newest update."""
+    return _scan(extra, want_history=False)[0]
+
+
+def history(extra=None, now=None, home=None):
+    """Ended sessions that can still be resumed, newest first."""
+    return _scan(extra, now, home)[1]
 
 
 def state_by_id(sid):
@@ -317,6 +543,27 @@ WARP_COLOR = {"blue": "blue", "emerald": "green", "amber": "yellow",
               "violet": "magenta", "red": "red", "zinc": "white"}
 
 
+_TOML_ESC = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\t": "\\t", "\n": "\\n",
+             "\f": "\\f", "\r": "\\r"}
+
+
+def toml_str(s):
+    """`s` as a TOML basic string: a quote, a backslash and control characters
+    escaped, everything else (an emoji included) written as itself. JSON's
+    surrogate-pair escapes for a character outside the Basic Multilingual Plane
+    are not valid TOML."""
+    out = []
+    for ch in str(s):
+        o = ord(ch)
+        if ch in _TOML_ESC:
+            out.append(_TOML_ESC[ch])
+        elif o < 0x20 or o == 0x7F:
+            out.append(f"\\u{o:04X}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 def slugify(name):
     out = "".join(c if (c.isalnum() or c in "-_") else "-" for c in str(name).lower())
     return ("maestro-" + out.strip("-"))[:60] or "maestro-session"
@@ -347,17 +594,19 @@ def claude_bin():
     return "claude"
 
 
-def claude_command(prompt, env=None, binary="claude"):
-    """One shell line: `K=V` pairs (sorted, quoted), the binary, the quoted prompt."""
+def claude_command(prompt, env=None, binary="claude", args=()):
+    """One shell line: `K=V` pairs (sorted, quoted), the binary, the quoted
+    arguments, the quoted prompt."""
     parts = [f"{k}={shlex.quote(str(v))}" for k, v in sorted((env or {}).items())]
     parts.append(binary)
+    parts.extend(shlex.quote(str(a)) for a in (args or ()))
     if prompt:
         parts.append(shlex.quote(" ".join(str(prompt).split())))
     return " ".join(parts)
 
 
 def spawn_warp(repo, prompt, title=None, color="blue", new_window=False, env=None,
-               slug=None):
+               slug=None, args=None):
     """Open a Warp tab via a Tab Config + the warp:// URI scheme.
 
     More robust than driving a terminal with AppleScript: Warp reads a TOML file
@@ -370,24 +619,24 @@ def spawn_warp(repo, prompt, title=None, color="blue", new_window=False, env=Non
         return {"ok": False, "error": "Warp spawning is macOS only"}
     slug = slugify(slug or title or Path(repo).name)
     d = proc.warp_tab_configs()
-    cmd = claude_command(prompt, env)
+    cmd = claude_command(prompt, env, args=args)
     toml = [
-        f'name = {json.dumps(str(title or Path(repo).name))}',
-        f'color = {json.dumps(WARP_COLOR.get(color, "blue"))}',
-        f'title = {json.dumps(str(title or Path(repo).name))}',
+        f'name = {toml_str(title or Path(repo).name)}',
+        f'color = {toml_str(WARP_COLOR.get(color, "blue"))}',
+        f'title = {toml_str(title or Path(repo).name)}',
         "",
         "[[panes]]",
         'id = "main"',
         'type = "terminal"',
-        f'directory = {json.dumps(str(repo))}',
-        f'commands = [{json.dumps(cmd)}]',
+        f'directory = {toml_str(repo)}',
+        f'commands = [{toml_str(cmd)}]',
         "is_focused = true",
         "",
     ]
     try:
         d.mkdir(parents=True, exist_ok=True)
-        (d / f"{slug}.toml").write_text("\n".join(toml))
-    except OSError as e:
+        (d / f"{slug}.toml").write_text("\n".join(toml), encoding="utf-8")
+    except (OSError, UnicodeError) as e:
         return {"ok": False, "error": f"could not write tab config: {e}"}
     uri = f"warp://tab_config/{slug}" + ("?new_window=true" if new_window else "")
     try:
@@ -410,21 +659,22 @@ def pick_terminal():
     return "ghostty"
 
 
-def spawn(repo, prompt, title=None, color="blue", new_window=False, env=None, slug=None):
+def spawn(repo, prompt, title=None, color="blue", new_window=False, env=None, slug=None,
+          args=None):
     which = pick_terminal()
     if which == "warp":
-        res = spawn_warp(repo, prompt, title, color, new_window, env, slug)
+        res = spawn_warp(repo, prompt, title, color, new_window, env, slug, args)
         if res.get("ok"):
             return {**res, "terminal": "warp"}
         # Warp is the default but should never be a dead end.
-        alt = spawn_ghostty(repo, prompt, title, new_window, env)
+        alt = spawn_ghostty(repo, prompt, title, new_window, env, args)
         return {**alt, "terminal": "ghostty",
                 "note": "Warp spawn failed, fell back to Ghostty: " + str(res.get("error"))}
-    res = spawn_ghostty(repo, prompt, title, new_window, env)
+    res = spawn_ghostty(repo, prompt, title, new_window, env, args)
     return {**res, "terminal": "ghostty"}
 
 
-def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None):
+def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None, args=None):
     """Open a Ghostty tab in `repo` running `claude`, with `prompt` pre-typed.
 
     Ghostty 1.3+ AppleScript. `initial input` types the prompt but does NOT send
@@ -435,8 +685,10 @@ def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None):
         return {"ok": False, "error": "AppleScript spawning is macOS only"}
     # The command stays the bare binary; with env it runs under /usr/bin/env.
     command = claude_bin()
-    if env:
-        command = "/usr/bin/env " + claude_command(None, env, command)
+    if env or args:
+        command = claude_command(None, env, command, args)
+        if env:
+            command = "/usr/bin/env " + command
     body = [
         'tell application "Ghostty"',
         "  activate",
@@ -487,6 +739,154 @@ def spawn_ghostty(repo, prompt, title=None, new_window=False, env=None):
         return {"ok": True}
     except (OSError, subprocess.SubprocessError) as e:
         return {"ok": False, "error": str(e)[:300], "script": script}
+
+
+SESSION_ID = re.compile(r"^[0-9a-fA-F][0-9a-fA-F-]{7,63}$")
+
+
+def _refuse(code, error):
+    return code, {"ok": False, "error": error}
+
+
+def session_folder(body_id, roots):
+    """The session folder `body_id` names, if the board may act on it: an
+    absolute path to a real (not symlinked) `<repo>/.claude/maestro/<session
+    name>` of a watched repo, holding a ledger-shaped state.json. A pure check:
+    ((folder, repo, state), None) when it is, else (None, (HTTP status,
+    payload)). Every route that changes a session folder asks this first."""
+    if not isinstance(body_id, str) or not body_id or "\0" in body_id:
+        return None, _refuse(400, "no session given")
+    try:
+        d = Path(body_id)
+        if not d.is_absolute() or ".." in d.parts:
+            return None, _refuse(404, "unknown session")
+        if d.is_symlink() or not d.is_dir():
+            return None, _refuse(404, "unknown session")
+        repo = d.parent.parent.parent                  # <repo>/.claude/maestro/<id>
+        if d.parent.name != "maestro" or d.parent.parent.name != ".claude":
+            return None, _refuse(403, "that folder is outside the watched roots")
+        real_repo = repo.resolve()
+        watched = {Path(r).resolve() for r in roots}
+        if real_repo not in watched or d.resolve() != real_repo / ".claude" / "maestro" / d.name:
+            return None, _refuse(403, "that folder is outside the watched roots")
+        if not SESSION_DIR.fullmatch(d.name):
+            return None, _refuse(404, "unknown session")
+        state = _read_state(d)
+        if state is None:
+            return None, _refuse(404, "unknown session")
+        return (d, repo, state), None
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError, RecursionError):
+        return None, _refuse(404, "unknown session")
+
+
+def _ledger_lock(d, wait=2.0):
+    """The ledger hook's own lock on this session folder (never through a
+    link), or None if it cannot be had within `wait` seconds."""
+    try:
+        fd = os.open(Path(d) / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                     | getattr(os, "O_CLOEXEC", 0), 0o644)
+    except (OSError, ValueError):
+        return None
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() > end:
+                os.close(fd)
+                return None
+            time.sleep(0.05)
+        except OSError:
+            os.close(fd)
+            return None
+
+
+def dismiss(d):
+    """Clear a session's open question: remove its question.json and mark its
+    ledger as no longer needing you. Only for a folder session_folder()
+    accepted. The ledger is rewritten under the hook's lock and replaced whole
+    (never truncated in place, never through a link), so a hook running at the
+    same moment never reads half of it."""
+    d = Path(d)
+    try:
+        os.unlink(d / "question.json")             # a link is removed, never followed
+    except OSError:
+        pass
+    fd = _ledger_lock(d)
+    if fd is None:
+        return
+    try:
+        s = _read_state(d)
+        if s is None:
+            return
+        s["needs_input"] = False
+        s.pop("alert", None)
+        tmp = d / "state.tmp"
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+                      | getattr(os, "O_CLOEXEC", 0), 0o644)
+        try:
+            data = memoryview(json.dumps(s, default=str).encode())
+            while data:
+                data = data[os.write(out, data):]
+        finally:
+            os.close(out)
+        os.replace(tmp, d / "state.json")
+    except (OSError, ValueError, TypeError):
+        pass
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+CANNOT_TELL = "cannot tell whether that session is still running"
+
+
+def resume_target(body_id, roots, now, is_claude, home=None):
+    """May this session folder be resumed, and where? A pure check: (HTTP status,
+    payload). Only a folder session_folder() accepts, whose session id is plain
+    hex, that has certainly ended, is not running in another folder, and whose
+    transcript is still there. `is_claude` answers True, False or None per pid
+    from one process snapshot; None in its place means no snapshot could be
+    taken, and then nothing can be shown to have ended: 409."""
+    found, refused = session_folder(body_id, roots)
+    if refused:
+        return refused
+    d, repo, state = found
+    try:
+        sid = state.get("session_id")
+        if d.name == "nosessio" or not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
+            return _refuse(400, "that session has no usable session id")
+        if is_claude is None:
+            return _refuse(409, CANNOT_TELL)
+        try:
+            live = liveness(state, now, is_claude)
+        except (ValueError, TypeError, AttributeError, ArithmeticError, RecursionError, OSError):
+            live = None                                # in doubt: do not open a second copy
+        if live is None:
+            return _refuse(409, CANNOT_TELL)
+        if live:
+            return _refuse(409, "that session is still running")
+        elsewhere = running_elsewhere(sid, d, roots, now, is_claude)
+        if elsewhere is None:
+            return _refuse(409, CANNOT_TELL)
+        if elsewhere:
+            return _refuse(409, "that session is still running")
+        try:
+            can = resumable(state, home)
+        except (ValueError, TypeError, ArithmeticError, RecursionError, OSError):
+            can = False
+        if not can:
+            return _refuse(410, "its transcript is gone; it can no longer be resumed")
+        cwd = repo
+        c = state.get("cwd")
+        if isinstance(c, str) and c and "\0" not in c and os.path.isabs(c) \
+                and os.path.isdir(c) and not os.path.islink(c):
+            cwd = Path(c)
+        return 200, {"ok": True, "repo": repo, "cwd": cwd, "session": sid,
+                     "name": _row(repo, d, state, False, now)["name"]}
+    except (OSError, ValueError, TypeError, AttributeError, ArithmeticError, RecursionError):
+        return _refuse(404, "unknown session")
 
 
 def find_root(start):
@@ -561,6 +961,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _not_allowed(self):
+        return self._send(405, json.dumps(
+            {"ok": False, "error": "this changes something: send it as a same-origin JSON POST"}),
+            extra={"Allow": "POST"})
+
     def do_GET(self):
         u = urlparse(self.path)
         q = parse_qs(u.query)
@@ -577,10 +982,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(served_state(data, time.time()), default=str))
 
         if u.path == "/api/orchestrations":
+            rail, ended = _scan(self.root)
             return self._send(200, json.dumps(
-                {"orchestrations": all_orchestrations(self.root),
+                {"orchestrations": rail, "historyCount": len(ended),
                  "repos": [{"path": str(r), "name": r.name} for r in repos(self.root)]},
                 default=str))
+
+        if u.path == "/api/history":
+            return self._send(200, json.dumps({"history": history(self.root)}, default=str))
 
         if u.path == "/api/stream":
             self.send_response(200)
@@ -656,8 +1065,11 @@ class Handler(BaseHTTPRequestHandler):
             }))
 
         if u.path == "/api/music":
-            a = q.get("a", [""])[0]
-            return self._send(200, json.dumps(music_do(a) if a else now_playing()))
+            # Reading what is playing is a GET; an action changes something, so
+            # it is a guarded POST, and a GET carrying one does nothing.
+            if "a" in q:
+                return self._not_allowed()
+            return self._send(200, json.dumps(now_playing()))
 
         if u.path == "/api/question":
             sid = q.get("id", [""])[0]
@@ -670,22 +1082,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, text if text is not None else "null")
 
         if u.path == "/api/dismiss":
-            sid = q.get("id", [""])[0]
-            d = Path(sid) if sid else state_dir(self.root)
-            for name in ("question.json",):
-                try:
-                    (d / name).unlink()
-                except (OSError, TypeError):
-                    pass
-            try:
-                sf = d / "state.json"
-                s = json.loads(sf.read_text())
-                s["needs_input"] = False
-                s.pop("alert", None)
-                sf.write_text(json.dumps(s, default=str))
-            except (OSError, json.JSONDecodeError, TypeError):
-                pass
-            return self._send(200, '{"ok":true}')
+            return self._not_allowed()             # it changes files: POST only
 
         if u.path == "/api/events":
             d = state_dir(self.root)
@@ -747,6 +1144,30 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             return self._send(200 if res.get("ok") else 500, json.dumps(res))
 
+        if u.path == "/api/resume":
+            roots = [*repos(self.root), self.root]
+            code, t = resume_target(body.get("id") if isinstance(body, dict) else None,
+                                    roots, time.time(), _snapshot_judge(proc.claude_pids()))
+            if code != 200:
+                return self._send(code, json.dumps(t, default=str))
+            res = spawn(t["cwd"], None, title=t["name"][:60], slug=f"resume-{t['session'][:8]}",
+                        args=["--resume", t["session"]])
+            return self._send(200 if res.get("ok") else 500, json.dumps(res, default=str))
+
+        if u.path == "/api/dismiss":
+            found, refused = session_folder(body.get("id") if isinstance(body, dict) else None,
+                                            [*repos(self.root), self.root])
+            if refused:
+                return self._send(refused[0], json.dumps(refused[1]))
+            dismiss(found[0])
+            return self._send(200, json.dumps({"ok": True}))
+
+        if u.path == "/api/music":
+            a = body.get("a") if isinstance(body, dict) else None
+            if not isinstance(a, str) or a not in ACTIONS:
+                return self._send(400, json.dumps({"ok": False, "error": "unknown music action"}))
+            return self._send(200, json.dumps(music_do(a)))
+
         if u.path == "/api/meta":
             d = Path(str(body.get("id") or ""))
             if not (d / "state.json").is_file():
@@ -802,8 +1223,9 @@ def main():
             subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "2", others[0][0]])
         elif others:
             print("  (brew install qrencode to get a scannable code here)")
-        print("\n  Read-only, except the music transport. Anyone on this network can\n"
-              "  see the board while it is bound this way.")
+        print("\n  Read-only from other devices: spawning, resuming, renaming, dismissing\n"
+              "  a question and the music transport work only from this Mac. Anyone on\n"
+              "  this network can see the board while it is bound this way.")
 
     if not a.no_open:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()

@@ -163,8 +163,8 @@ reliably than a Claude model does.
 | 8 tiered agents | `scout` `scribe` `codex` (haiku) · `builder` `section-lead` `visual-reviewer` `adversary` (sonnet) · `surgeon` (opus) |
 | Indented agent tree | Agent panel, via `subagentStatusLine` — nesting, tier colour, context meter, elapsed |
 | Two-row status line | Model · project · branch · cost, then context · agent census · `depth N/5` · board link. Also persists each `rate_limits` reading to `usage.json` for sweep pacing |
-| Board | `http://127.0.0.1:7717` — fan-out DAG, lanes, worktrees, screenshots |
-| Ledger | `.claude/maestro/<session>/{events.jsonl,state.json}`, one per session, pinned where the conductor starts (its project root, or its own worktree if it runs in one); every subagent's hooks, worktree builders included, land there via `~/.claude/maestro/sessions/<session>` |
+| Board | `http://127.0.0.1:7717` — the sessions running now (fan-out DAG, lanes, worktrees, screenshots), with ended sessions you can resume under History |
+| Ledger | `.claude/maestro/<session>/{events.jsonl,state.json}`, one per session, pinned where the conductor starts (its project root, or its own worktree if it runs in one); every subagent's hooks, worktree builders included, land there via `~/.claude/maestro/sessions/<session>`. Maestro removes its own files from old sessions (see *What Maestro cleans up*) |
 | Token accounting | Per-agent and conductor spend from the transcripts, on the board and lanes |
 | Phase-boundary handoffs | `/handoff` writes a validated handoff for this session (`.claude/maestro/handoffs/<session>.md`), then asks how to continue: a new tab, or `/clear` here and any message |
 | Re-check | Speaks only with news — an undelivered report, a silent agent, a repeated failure, a file collision, depth 5. Re-delivers swallowed reports as digest + pointer |
@@ -277,8 +277,26 @@ line, without a context bar or a running clock.
 ## The board
 
 Watches every repo under the search roots, not just the one it started in.
-The left rail lists one item per orchestration; click to switch, double-click
-to rename.
+The left rail lists the sessions running now, any that need you first, each
+with one line saying what it is working on: its running agents' dispatch labels
+(the first two, then `+N more`), else its latest label, else `no agents
+dispatched`. A name you gave a session is its title and is never repeated as
+that line. Click to switch, double-click to rename.
+
+**History** is a separate list of ended sessions that can still be resumed,
+newest first. It lists only sessions that have certainly ended. When the board
+cannot take a process snapshot, History is empty and no session with a
+recorded pid is on the rail; a session its ledger does not mark ended, whose
+recorded pid is not a usable pid, is on neither list; and a session whose id
+is running, or cannot be judged, in another ledger folder (it was resumed from
+another directory) is left out. An
+ended session's line is the title of the handoff it wrote, else its latest
+dispatch label, else `no agents dispatched`. Opening one shows its recorded
+tree; agents that never reported finishing show as orphaned, never as running.
+**Resume** opens a terminal tab running `claude --resume <session id>` in the
+session's folder. It refuses with 409 a session that is still running (in its
+own folder or another), or whose state it cannot tell, and with 410 one whose
+transcript is gone.
 
 `+ New orchestration` spawns a real terminal tab in the right directory with
 `claude` running.
@@ -290,28 +308,36 @@ to rename.
   input`, so the prompt is **typed but not sent**. Needs macOS Automation
   permission, granted on first use.
 
-`POST /api/spawn` and `/api/meta` refuse any non-loopback client, so `--lan`
-gives other devices a read-only view. They also refuse anything but a JSON
-body (`Content-Type: application/json`) from the board's own page
-(`Origin: http://127.0.0.1:<port>` or `http://localhost:<port>`) or from no
-page at all (`curl`), so another site open in your browser cannot spawn a tab.
-Spawn also rejects a repo outside the watched roots.
+Everything on the board that changes something is a POST: `/api/spawn`,
+`/api/resume`, `/api/meta`, `/api/dismiss`, and `/api/music` with an action.
+Each refuses any non-loopback client, so over `--lan` other devices can see
+the board but cannot spawn, resume, rename, dismiss a question or drive the
+music transport. Each also refuses anything but a JSON body (`Content-Type:
+application/json`) from the board's own page (`Origin: http://127.0.0.1:<port>`
+or `http://localhost:<port>`) or from no page at all (`curl`), so another site
+open in your browser cannot use them. `GET /api/dismiss`, and a `GET
+/api/music` carrying an action, answer 405. Spawn rejects a repo outside the
+watched roots; Resume and Dismiss accept only a real session folder of a
+watched repo, never a symlink.
 
 ### API
 
 | Route | Returns |
 |---|---|
 | `GET /api/state[?id=]` | Reconstructed tree for a session |
-| `GET /api/orchestrations` | Every session across every watched repo |
+| `GET /api/orchestrations` | The live sessions across every watched repo, and `historyCount` |
+| `GET /api/history` | Sessions that have certainly ended and can still be resumed, newest first |
 | `GET /api/stream[?id=]` | SSE, pushes on `state.json` mtime change |
 | `GET /api/events` | Last 400 ledger events |
 | `GET /api/question[?id=]` | Pending blocking question, or `null` |
-| `GET /api/dismiss[?id=]` | Clears the question and `needs_input` |
-| `GET /api/music[?a=]` | Spotify/Music transport; `a=next\|prev\|playpause` |
+| `GET /api/music` | What Spotify/Music is playing |
 | `GET /api/shot?p=` | A screenshot, path-checked against the watched roots |
 | `GET /api/net` | Bind address plus reachable tailnet/LAN URLs |
 | `POST /api/spawn` | `{repo,name,prompt,color,newWindow}` — loopback, same-origin JSON only |
 | `POST /api/meta` | `{id,name,color}` — loopback, same-origin JSON only |
+| `POST /api/resume` | `{id}` — opens `claude --resume` in a new tab; loopback, same-origin JSON only, a session folder inside a watched repo |
+| `POST /api/dismiss` | `{id}` — clears the question and `needs_input`; loopback, same-origin JSON only, a session folder inside a watched repo |
+| `POST /api/music` | `{a}` — Spotify/Music transport, `a` is `next\|prev\|playpause`; loopback, same-origin JSON only |
 
 ---
 
@@ -799,6 +825,7 @@ so one orphaned by a deleted session dir dies on its own.
 | `MAESTRO_INBOX_PRUNE` | on | `0` stops maestro removing stale idle pings from the mailbox |
 | `MAESTRO_IDLE_CATCH` | `1.5` | Seconds to wait on `TeammateIdle` for the frame to be written |
 | `MAESTRO_LEDGER_OFF` | off | `1` disables ledger writes entirely |
+| `MAESTRO_RETENTION` | on | `0` turns the automatic cleanup of old session files off |
 | `MAESTRO_CAFFEINATE` | `-ims` | Flags to pass; `0` never asserts |
 | `MAESTRO_CAFFEINATE_TTL` | `3600` | Hard ceiling on one assertion |
 | `MAESTRO_CAFFEINATE_MAX_IDLE` | `900` | Idle seconds before a node stops holding it |
@@ -821,6 +848,8 @@ so one orphaned by a deleted session dir dies on its own.
 ```
 .claude/maestro/
   current                  pointer to the newest session dir
+  .pruned-at               written by the session-start hook when it starts a cleanup (the
+                           cleanup itself writes nothing)
   <session-id>/
     events.jsonl           every hook payload, appended (of a prompt you
                            send, only its length, never its text)
@@ -862,9 +891,56 @@ so one orphaned by a deleted session dir dies on its own.
                                     uncommitted by `publish`; the user commits it
 ```
 
+Session folders do not last forever: Maestro removes its own files from old
+ones, and the folder with them (see below).
+
 Add `**/.claude/maestro/` to `.gitignore`; commit `baselines/` if you want visual
 regression references in the repo, and commit `.claude/maestro-lessons.md` if
 you want repo-scoped lessons shared with the team.
+
+### What Maestro cleans up
+
+- **Only its own files, exactly these:** `events.jsonl`, `state.json`,
+  `meta.json`, `question.json`, `recheck.json`, `caffeinate.pid`, `.llm-last`,
+  `verdict.txt`, `.lock`, `.recheck.lock`. Only inside a session folder (named
+  with 8 lowercase hex characters, or `nosessio`, and holding a Maestro
+  ledger), and the folder goes only if it is then empty. Nothing else under
+  `.claude/maestro/` is ever touched (mocks, plans, handoffs, reports,
+  screenshots), and no symlink is followed.
+- **Ended, transcript gone, not updated for a day:** loses its Maestro files.
+  Nothing is deleted from a ledger updated in the last 24 hours, whatever its
+  process or status say. **Ended, still resumable:** loses only its
+  `events.jsonl`, 7 days after its last update.
+- **Never:** a live session; the session `current` points to (matched as the
+  folder itself, however its path is spelled: through a link, in another
+  Unicode form, or with `..`, each `..` stepping back from wherever the name
+  before it led, as the system reads paths); a ledger written on another
+  machine. Each session records a random id for the machine it runs on, kept
+  in `maestro-machine-id` in the Claude config folder (`$CLAUDE_CONFIG_DIR`
+  when set, else `~/.claude`) and created at the first session start. A ledger
+  naming another machine's id, or a value that is not an id, is left alone; if
+  this machine's id cannot be read, every ledger that names one is kept; a
+  ledger with no id (written before ids were recorded) is judged as before.
+- **When it cannot tell, it keeps:** a process check that cannot answer, a
+  `projects/` folder (or a folder in it) it cannot read, a `projects/` folder
+  that does not exist, a transcript that is a link, a transcript recorded
+  outside this machine's Claude config folder (another home, a container, a
+  second config folder), an unreadable or malformed ledger, a missing or
+  malformed session id, an impossible timestamp, a `current` that is not a
+  plain file. Transcripts are looked for at the path the ledger recorded, then
+  under the Claude config folder's `projects/`; a transcript counts as gone
+  only when it is absent from that `projects/` folder.
+- **It runs by itself** at a session's start (a fresh start only, not resume,
+  clear or compact, and never inside a subagent), in the background, at most
+  once a day per repo, for that repo only. The session never waits for it.
+  `MAESTRO_RETENTION=0` turns it off.
+- **By hand:** `python3 maestro/scripts/retention.py ROOT...` is a dry run that
+  reports per repo what it would remove (ROOT is a repo or a folder of repos);
+  `--repo PATH` limits it to exactly that repo (repeatable, and it mixes
+  with ROOT arguments; a path with no `.claude/maestro` is skipped); `--apply` deletes and reports
+  what was actually removed. A `--repo` with no path or one starting with `-`,
+  or an unknown option, is a usage error: exit 2, and nothing is planned or
+  deleted.
 
 ---
 
@@ -888,7 +964,20 @@ you want repo-scoped lessons shared with the team.
 - Token totals refresh on stop events only: a live agent shows nothing until
   its first `SubagentStop`, and an agent whose stop never matches its node
   (see reaping) keeps `tokens: 0`. Totals are floor values, not billing.
-- The board is read-only apart from spawning and the music transport.
+- The board changes things in five places: spawn a tab, resume a session,
+  rename or recolour one (`meta.json`), dismiss a question, and the music
+  transport. Each is a loopback-only, same-origin JSON POST.
+- **A session Maestro has deleted cannot be brought back**, and a session whose
+  transcript Claude Code has removed leaves History. On a machine with more than
+  one Claude config folder, each holds its own machine id, so the cleanup keeps
+  the ledgers of sessions run under another one as another machine's; for a
+  ledger with no id, a transcript in the config folder the cleanup does not
+  look in is treated as gone when the ledger did not record its path (a
+  recorded path outside that folder is doubt, and the session is kept). If
+  `maestro-machine-id` is deleted or replaced, the cleanup keeps ledgers
+  recorded under the old id as another machine's. A Claude config folder
+  copied to another machine carries its id, and the cleanup then takes the two
+  machines for one.
 - Split-pane agent teams need tmux or iTerm2. In-process mode is the default.
 - **Lessons ledger is tamper-evident, not tamper-proof.** It catches
   accidental or naive edits, not deliberate forgery by code that already has
@@ -927,8 +1016,9 @@ echo '{"columns":100,"tasks":[{"id":"1","type":"scout","status":"running","descr
 **Nothing in `.claude/maestro/`.** Hooks are disabled or untrusted. Run
 `/hooks` and confirm the maestro entries. `MAESTRO_DEBUG=1` surfaces errors.
 
-**Board says "no session yet".** The ledger writes on the first hook. Run one
-turn, then reload.
+**Board says "no session yet", or the rail says "Nothing running".** The ledger
+writes on the first hook. Run one turn, then reload. An ended session is under
+History, not on the rail.
 
 **Ghostty tab opens and dies.** Ghostty runs `command` under
 `bash --noprofile --norc` with the app's GUI PATH, so a binary in `~/.local/bin`

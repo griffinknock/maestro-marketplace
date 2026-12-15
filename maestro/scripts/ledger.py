@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -1023,9 +1024,19 @@ def home(payload):
     base = d.parent.parent.parent
     d.mkdir(parents=True, exist_ok=True)
     # Pointer so `/board` and the tree renderer find the newest session fast.
+    # Never through a link, never into a file that is not a plain one (a hard
+    # link shares its bytes with another file), and never waiting on a FIFO.
     try:
-        (Path(base) / ".claude" / "maestro" / "current").write_text(str(d))
-    except OSError:
+        fd = os.open(Path(base) / ".claude" / "maestro" / "current",
+                     os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o644)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                os.ftruncate(fd, 0)
+                os.write(fd, os.fsencode(str(d)))
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
         pass
     # A spawn from the board leaves a name and colour waiting. Claim it once,
     # so the rail item is already labelled before the first tool call lands.
@@ -1275,6 +1286,17 @@ def apply(state, payload, d=None):
             state["pid"] = claude_pid()
         except Exception:
             state["pid"] = None
+        # The machine this session runs on, as a random id kept in the Claude
+        # config folder (created at the first session start): a sweep
+        # elsewhere (another computer, a container sharing the repo) leaves
+        # this ledger alone.
+        try:
+            from retention import machine_id
+            mid = machine_id(create=True)
+            if isinstance(mid, str):
+                state["machine"] = mid
+        except Exception:
+            pass
 
     elif ev == "PreToolUse":
         tool = payload.get("tool_name") or ""
@@ -1630,6 +1652,50 @@ def caffeinate(d, state, ev):
             pass
 
 
+def maybe_prune(payload, d, now=None, popen=subprocess.Popen):
+    """Start the retention sweep for this session's repo, at most once a day.
+
+    Only a fresh `startup` of a top-level session. The sweep is a separate,
+    detached process (this hook imports retention only to read the machine id,
+    never to sweep), so the hook neither waits for it nor can be broken by it.
+    True only when it was started.
+    """
+    try:
+        if os.environ.get("MAESTRO_RETENTION") == "0":
+            return False
+        if (payload.get("hook_event_name") != "SessionStart"
+                or payload.get("source") != "startup" or payload.get("agent_id")):
+            return False
+        repo = d.parent.parent.parent
+        # The stamp's folder must be real: never create through a link.
+        for part in (repo / ".claude", repo / ".claude" / "maestro"):
+            if part.is_symlink() or not part.is_dir():
+                return False
+        stamp = repo / ".claude" / "maestro" / ".pruned-at"
+        now = time.time() if now is None else now
+        # Claim the stamp atomically, never through a link; never wait.
+        fd = os.open(stamp, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            st = os.fstat(fd)
+            # A hard link shares its bytes with another file: never truncate it.
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                return False
+            if st.st_size > 0 and now - st.st_mtime < 86400:
+                return False
+            os.ftruncate(fd, 0)
+            os.write(fd, str(int(now)).encode())
+            popen([sys.executable, str(Path(__file__).resolve().parent / "retention.py"),
+                   "--apply", "--repo", str(repo)],
+                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL, start_new_session=True)
+        finally:
+            os.close(fd)
+        return True
+    except Exception:
+        return False
+
+
 def main():
     # The re-orchestrator's second-opinion call is itself a Claude Code session.
     # Without this guard it would write its own ledger and steal the `current`
@@ -1707,6 +1773,10 @@ def main():
             caffeinate(d, state, payload.get("hook_event_name") or "")
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
+    try:
+        maybe_prune(payload, d)
+    except Exception:                     # the prune never fails the hook
+        pass
     if payload.get("hook_event_name") == "UserPromptSubmit":
         # Silent and exit 0, always: this event's stdout is added to the
         # user's prompt, and exit 2 would block the prompt.
