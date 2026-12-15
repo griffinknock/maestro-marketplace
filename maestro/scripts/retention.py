@@ -333,7 +333,15 @@ def _current(maestro):
     try:
         st = os.stat(txt)
     except (FileNotFoundError, NotADirectoryError):
-        return True, None
+        # A hand-written `..` after a component that does not exist, or is not
+        # a folder, fails here though the path names a real folder: resolve it
+        # (links first, then `..`) and look again.
+        try:
+            st = os.stat(os.path.realpath(txt))
+        except (FileNotFoundError, NotADirectoryError):
+            return True, None
+        except (OSError, ValueError):
+            return False, None
     except (OSError, ValueError):
         return False, None
     return True, (st.st_dev, st.st_ino)

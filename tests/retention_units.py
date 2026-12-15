@@ -588,6 +588,41 @@ check("A3: a `current` naming no folder that exists protects nothing, as before"
       (wsU / ".claude/maestro/current").write_text(str(tmp / "gone-folder")) is not None
       and actions(wsU) == ["delete"], actions(wsU))
 
+# R20: a hand-written `current` spelled with `..` past a component that does not
+# exist, or is not a folder, still names its folder. Each workspace has two
+# ended, transcript-less sessions idle 40 days: the one `current` names, and one
+# that must still be planned (so "nothing planned" from doubt cannot pass here).
+def r20(label, pointer):
+    w = new_ws(tmp, f"wsR20-{label}")
+    session(w, "dead0020", sid="dead0020", updated=old)
+    session(w, "dead0021", sid="dead0021", updated=old)
+    m = w / ".claude/maestro"
+    (m / "current").write_text(pointer(m))
+    return {e["dir"].name: e["action"] for e in retention.plan(w, now, is_claude=alive, home=home)}
+
+
+got = r20("nosuch", lambda m: f"{m}/nosuch/../dead0020")
+check("R20: `current` = <maestro>/nosuch/../<id>: that folder is not planned",
+      got == {"dead0021": "delete"}, got)
+got = r20("statejson", lambda m: f"{m}/dead0021/state.json/../../dead0020")
+check("R20: `current` = <maestro>/<other-session>/state.json/../../<id>: that folder is not planned",
+      got == {"dead0021": "delete"}, got)
+got = r20("nothere", lambda m: f"{m}/nosuch/../nothere")
+check("R20: `current` = <maestro>/nosuch/../nothere names nothing: it protects nothing, both still planned",
+      got == {"dead0020": "delete", "dead0021": "delete"}, got)
+lockedR20 = None
+try:
+    def _locked_pointer(m):
+        global lockedR20
+        lockedR20 = m / "locked"; (lockedR20 / "dead0020").mkdir(parents=True)
+        os.chmod(lockedR20, 0)
+        return f"{m}/nosuch/../locked/dead0020"
+    got = r20("locked", _locked_pointer)
+finally:
+    if lockedR20 is not None:
+        os.chmod(lockedR20, stat.S_IRWXU)
+check("R20: a `..` pointer whose real path cannot be looked at is doubt: nothing planned", got == {}, got)
+
 # A4: a repo swapped for a link between plan and apply is not followed
 wsR = new_ws(tmp, "wsSwapRepo"); session(wsR, "dead00b4", sid="deadb4", updated=old)
 eR = retention.plan(wsR, now, is_claude=alive, home=home)
