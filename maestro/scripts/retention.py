@@ -5,7 +5,8 @@ still be resumed, and which of Maestro's files may be deleted.
 The rule, for a session folder under <repo>/.claude/maestro/<id>/:
   - live (a running claude process, or a very recent ledger): never touched.
   - the folder `current` names: never touched.
-  - written on another machine (its recorded `host`): never touched.
+  - written on another machine (its recorded `machine` id is not this
+    machine's, or this machine's id cannot be read): never touched.
   - not resumable (its Claude transcript is certainly gone from this
     machine's own projects folder), and not updated for DELETE_GRACE:
     Maestro's own files go.
@@ -28,7 +29,6 @@ import json
 import math
 import os
 import re
-import socket
 import stat
 import subprocess
 import sys
@@ -62,6 +62,97 @@ def config_dir(home=None):
         return Path(home) / ".claude"
     env = os.environ.get("CLAUDE_CONFIG_DIR")
     return Path(env) if env else Path.home() / ".claude"
+
+
+MACHINE_ID_FILE = "maestro-machine-id"
+MACHINE_ID = re.compile(r"[0-9a-f]{32}")
+MACHINE_ID_MAX = 64                 # an id and its newline is 33 bytes; more is not one
+_ABSENT = object()
+
+
+def machine_id(home=None, create=False):
+    """This machine's id: 32 lowercase hex characters kept in
+    <config_dir(home)>/maestro-machine-id, or None when it cannot be read. Each
+    ledger records it at session start, so a sweep can tell this machine's
+    ledgers from another's. With create=True (the session-start hook only) a
+    missing file is created, but only inside a config folder that already
+    exists; a file that is there and is not a valid id is never replaced.
+    Never raises."""
+    try:
+        path = config_dir(home) / MACHINE_ID_FILE
+        got = _read_machine_id(path)
+        if got is _ABSENT:
+            return _create_machine_id(path) if create else None
+        return got
+    except Exception:               # an id that cannot be had is no id
+        return None
+
+
+def _read_machine_id(path):
+    """The id held in the regular file `path`; _ABSENT when nothing is there;
+    None for anything else (a link, a FIFO, a folder, unreadable, too long, not
+    an id). Opened without following a link and without waiting."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return _ABSENT
+    except (OSError, ValueError):
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = b""
+        while len(data) <= MACHINE_ID_MAX:
+            b = os.read(fd, MACHINE_ID_MAX + 1 - len(data))
+            if not b:
+                break
+            data += b
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(data) > MACHINE_ID_MAX:
+        return None
+    try:
+        txt = data.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    return txt if MACHINE_ID.fullmatch(txt) else None
+
+
+def _create_machine_id(path):
+    """Create the id file at `path`, once. The id is written in full to a fresh
+    temp name in the same folder, then hard-linked to `path`, which fails if
+    anything (a file, a link, dangling or not) is already there: no reader ever
+    sees half an id, and nothing is written through a link. The temp name always
+    goes. If another process got there first, its id is read back."""
+    folder = path.parent
+    if not os.path.isdir(folder):   # never create the config folder (it may itself be a link)
+        return None
+    import secrets                  # only here: reading the id never pays for it
+    new = secrets.token_hex(16)
+    tmp = folder / f".{MACHINE_ID_FILE}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                 | getattr(os, "O_CLOEXEC", 0), 0o644)
+    try:
+        try:
+            data = (new + "\n").encode("ascii")
+            while data:
+                data = data[os.write(fd, data):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            got = _read_machine_id(path)
+            return got if isinstance(got, str) else None
+        return new
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def session_live(state, now, is_claude=proc.is_claude):
@@ -354,24 +445,15 @@ def _size(f):
         return 0
 
 
-def _hostname():
-    """This machine's hostname, or None when it cannot be read."""
-    try:
-        h = socket.gethostname()
-    except (OSError, ValueError, UnicodeError):
-        return None
-    return h if isinstance(h, str) and h else None
-
-
-def _other_host(state, me):
-    """True when the ledger was written on another machine, or names its host
-    in a way that cannot be compared: this machine's processes and transcripts
-    say nothing about it, so it is kept. A ledger with no `host` (every one
-    written before hosts were recorded) is judged as before."""
-    h = state.get("host")
-    if h is None:
+def _other_machine(state, me):
+    """True when the ledger names a machine this one cannot vouch for: another
+    machine's id, a value that is not an id, or any id at all when this
+    machine's own (`me`) cannot be read. This machine's processes and
+    transcripts say nothing about such a ledger, so it is kept. A ledger with no
+    `machine` (every one written before ids were recorded) is judged as before."""
+    if "machine" not in state:
         return False
-    return not (isinstance(h, str) and h and me is not None and h == me)
+    return not (me is not None and state["machine"] == me)
 
 
 def plan(repo, now, is_claude=None, home=None):
@@ -393,7 +475,7 @@ def plan(repo, now, is_claude=None, home=None):
     ok, cur = _current(maestro)
     if not ok:
         return []
-    me = _hostname()
+    me = machine_id(home)           # read only: only the session-start hook creates it
     out = []
     try:
         names = sorted(os.listdir(maestro))
@@ -406,8 +488,8 @@ def plan(repo, now, is_claude=None, home=None):
         state = _read_state(d)
         if state is None or _updated_in_doubt(state):
             continue
-        if _other_host(state, me):
-            continue                # another machine's ledger: not ours to judge
+        if _other_machine(state, me):
+            continue                # another machine's ledger, or one this machine cannot place
         sid = state.get("session_id")
         if name != "nosessio" and not (isinstance(sid, str) and _SAFE_ID.fullmatch(sid)):
             continue                # an id that cannot be searched for: doubt

@@ -9,8 +9,8 @@ directory. Exit code is 0 when every check passes.
 """
 import json
 import os
+import re
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -40,8 +40,11 @@ def check(name, cond, detail=""):
         FAILURES.append(name)
 
 
-check("D: no test process here or its subprocesses reads the real Claude config",
-      "CLAUDE_CONFIG_DIR" not in os.environ and "CLAUDE_CONFIG_DIR" not in replay.ENV)
+_replay_cfg = replay.ENV.get("CLAUDE_CONFIG_DIR") or ""
+check("D: no test process here reads the real Claude config, and every hook it runs gets a temp one",
+      "CLAUDE_CONFIG_DIR" not in os.environ and bool(_replay_cfg)
+      and Path(_replay_cfg).resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+      and Path(_replay_cfg).resolve() != (Path.home() / ".claude").resolve(), _replay_cfg)
 
 tmp = Path(tempfile.mkdtemp(prefix="maestro-retention-")).resolve()
 home = tmp / "home"; home.mkdir()
@@ -460,7 +463,7 @@ check("a hex folder whose session id cannot be searched is kept", retention.plan
 # A1: a ledger written on another machine, or in a container sharing the repo,
 # is never judged by this machine's evidence.
 def a1_ledger(ws_, name, sid, *, updated, pid=MISSING, root_status="idle", transcript=None,
-              host=MISSING, agents=None):
+              machine=MISSING, agents=None):
     d = ws_ / ".claude/maestro" / name; d.mkdir()
     st = {"session_id": sid, "cwd": str(ws_), "updated": updated,
           "nodes": {"root": {"id": "root", "status": root_status}, **(agents or {})}}
@@ -468,8 +471,8 @@ def a1_ledger(ws_, name, sid, *, updated, pid=MISSING, root_status="idle", trans
         st["pid"] = pid
     if transcript is not None:
         st["transcript"] = str(transcript)
-    if host is not MISSING:
-        st["host"] = host
+    if machine is not MISSING:
+        st["machine"] = machine
     (d / "state.json").write_text(json.dumps(st))
     (d / "events.jsonl").write_text("x"); (d / "meta.json").write_text("{}")
     return d
@@ -522,16 +525,138 @@ guard("A1: an odd recorded path (empty, relative, NUL, very long) never raises a
 guard("A1: and only the empty one (not a recorded path) can be gone",
       lambda: [retention.transcript_state({"transcript": p, "session_id": "oddp1", "cwd": ""}, home)
                for p in ODD] == ["gone", "unknown", "unknown", "unknown", "unknown"])
-ME = socket.gethostname()
-for i, (label, host, want) in enumerate((("another machine's", ME + "-elsewhere", []), ("this machine's", ME, ["delete"]),
-                                         ("no", MISSING, ["delete"]), ("an unusable", 5, []))):
-    w = new_ws(tmp, f"ws36-{i}")
-    a1_ledger(w, "c1000006", "hostx1", updated=old, host=host)
-    check(f"A1: {label} host, 40 days old, no transcript: " + ("not planned" if not want else "judged normally"),
-          actions(w) == want, actions(w))
-c_host = replay.Conductor(PLUGIN, replay.workspace(), "c1000007-0000-0000-0000-000000000000")
-c_host.fire(hook_event_name="SessionStart", source="startup")
-check("A1: a replayed SessionStart records this machine's host", c_host.state().get("host") == ME, c_host.state().get("host"))
+# R22: each ledger records a random id for the machine it runs on, kept in
+# <config>/maestro-machine-id. A ledger naming another machine, or naming one
+# when this machine's id cannot be read, is never judged by this machine.
+ID_FILE = "maestro-machine-id"
+X = "0123456789abcdef0123456789abcdef"
+Y = "fedcba9876543210fedcba9876543210"
+_nm = [0]
+
+
+def id_home(kind):
+    """A temp home with a projects folder, its id file as `kind` says."""
+    _nm[0] += 1
+    h = tmp / f"idhome{_nm[0]}-{kind}"; (h / ".claude/projects").mkdir(parents=True)
+    f = h / ".claude" / ID_FILE
+    if kind == "valid":
+        f.write_text(X + "\n")
+    elif kind == "garbage":
+        f.write_text("not a machine id\n")
+    elif kind == "link":
+        real_id = tmp / f"idreal{_nm[0]}"; real_id.write_text(X + "\n"); f.symlink_to(real_id)
+    elif kind == "folder":
+        f.mkdir()
+    return h                            # "missing": no id file at all
+
+
+def machine_actions(h, machine):
+    _nm[0] += 1
+    w = new_ws(tmp, f"ws36-{_nm[0]}")
+    a1_ledger(w, "c1000006", "machx1", updated=old, machine=machine)
+    return actions(w, home_=h)
+
+
+hX = id_home("valid")
+guard("R22: machine_id reads this machine's id from <home>/.claude", lambda: retention.machine_id(hX) == X)
+for label, m, want in (("another machine's id", Y, []), ("this machine's id", X, ["delete"]),
+                       ("no", MISSING, ["delete"]), ("a malformed (5)", 5, []),
+                       ("this machine's id in upper case as its", X.upper(), [])):
+    got = machine_actions(hX, m)
+    check(f"R22: {label} machine, 40 days old, no transcript: " + ("delete" if want else "not planned"),
+          got == want, got)
+for kind in ("missing", "garbage", "link", "folder"):
+    h = id_home(kind)
+    got = (retention.machine_id(h), machine_actions(h, X), machine_actions(h, MISSING))
+    check(f"R22: this machine's id file {kind}: no id; a ledger recording one is not planned, "
+          "one with no machine is still delete", got == (None, [], ["delete"]), got)
+
+hC = tmp / "idcreate"; (hC / ".claude").mkdir(parents=True)
+check("R22: reading alone never creates the id", retention.machine_id(hC) is None and not (hC / ".claude" / ID_FILE).exists())
+first, second = retention.machine_id(hC, create=True), retention.machine_id(hC, create=True)
+check("R22: machine_id(create=True) creates a valid id, 32 lowercase hex and a newline",
+      isinstance(first, str) and re.fullmatch(r"[0-9a-f]{32}", first) is not None
+      and (hC / ".claude" / ID_FILE).read_text() == first + "\n", first)
+check("R22: a second call returns the same id", second == first, (first, second))
+check("R22: and no temp file is left in the folder", sorted(os.listdir(hC / ".claude")) == [ID_FILE],
+      sorted(os.listdir(hC / ".claude")))
+hN = tmp / "idnoconfig"; hN.mkdir()
+check("R22: with the config folder missing: None, and nothing is created",
+      retention.machine_id(hN, create=True) is None and list(hN.iterdir()) == [], list(hN.iterdir()))
+hD = tmp / "iddangle"; (hD / ".claude").mkdir(parents=True); dangle = tmp / "id-dangle-target"
+(hD / ".claude" / ID_FILE).symlink_to(dangle)
+check("R22: an id path that is a dangling link: None, nothing written through it, the link kept",
+      retention.machine_id(hD, create=True) is None and not os.path.lexists(dangle)
+      and os.readlink(hD / ".claude" / ID_FILE) == str(dangle) and os.listdir(hD / ".claude") == [ID_FILE],
+      (os.path.lexists(dangle), os.listdir(hD / ".claude")))
+hLk = tmp / "idlinkvalid"; (hLk / ".claude").mkdir(parents=True); linked = tmp / "id-link-target"
+linked.write_text(X + "\n"); (hLk / ".claude" / ID_FILE).symlink_to(linked)
+check("R22: an id path that is a link to a valid id: None, the target unchanged, the link kept",
+      retention.machine_id(hLk, create=True) is None and linked.read_text() == X + "\n"
+      and os.readlink(hLk / ".claude" / ID_FILE) == str(linked) and os.listdir(hLk / ".claude") == [ID_FILE])
+GARBAGE = b"garbage\x00\xff not an id\n"
+hG = tmp / "idgarbage"; (hG / ".claude").mkdir(parents=True); (hG / ".claude" / ID_FILE).write_bytes(GARBAGE)
+check("R22: a garbage id file: None, and its bytes are unchanged",
+      retention.machine_id(hG, create=True) is None and (hG / ".claude" / ID_FILE).read_bytes() == GARBAGE
+      and os.listdir(hG / ".claude") == [ID_FILE])
+CONTENTS = ((X + "\n", X), (X, X), ("  " + X + " \n", X), (X.upper() + "\n", None), (X[:31] + "\n", None),
+            (X + "0\n", None), (X + "\n" + X + "\n", None), (X + " " * 64, None), ("", None))
+got = []
+for i, (text, _) in enumerate(CONTENTS):
+    hK = tmp / f"idcontent{i}"; (hK / ".claude").mkdir(parents=True); (hK / ".claude" / ID_FILE).write_text(text)
+    got.append(retention.machine_id(hK, create=True))
+check("R22: only a full 32-character lowercase hex id, spaces around it aside, is an id; nothing over 64 bytes",
+      got == [want for _, want in CONTENTS], got)
+ID_SUB = ("import sys; sys.path.insert(0, sys.argv[1]); import retention; from pathlib import Path; "
+          "print(retention.machine_id(Path(sys.argv[2]), create=True))")
+hF = tmp / "idfifo"; (hF / ".claude").mkdir(parents=True); os.mkfifo(hF / ".claude" / ID_FILE)
+try:
+    gotF = subprocess.run([sys.executable, "-c", ID_SUB, str(PLUGIN), str(hF)], capture_output=True,
+                          text=True, timeout=60).stdout.strip()
+except subprocess.TimeoutExpired:
+    gotF = "hung"
+check("R22: an id path that is a FIFO: None, without hanging", gotF == "None", gotF)
+ID_RACE = """
+import sys, time
+sys.path.insert(0, sys.argv[1]); import retention
+from pathlib import Path
+go = float(sys.argv[3])
+while time.time() < go: pass
+print(retention.machine_id(Path(sys.argv[2]), create=True))
+"""
+race_bad = []
+for i in range(20):
+    hR = tmp / f"idrace{i}"; (hR / ".claude").mkdir(parents=True)
+    go = time.time() + 0.8
+    ps = [subprocess.Popen([sys.executable, "-c", ID_RACE, str(PLUGIN), str(hR), str(go)],
+                           stdout=subprocess.PIPE, text=True) for _ in range(3)]
+    outs = [p_.communicate()[0].strip() for p_ in ps]
+    on_disk = (hR / ".claude" / ID_FILE).read_text()
+    if not (len(set(outs)) == 1 and on_disk == outs[0] + "\n" and re.fullmatch(r"[0-9a-f]{32}", outs[0])
+            and os.listdir(hR / ".claude") == [ID_FILE]):
+        race_bad.append((i, outs, on_disk, os.listdir(hR / ".claude")))
+check("R22: hooks racing to create the id all get the same one, and no temp file is left (20 trials)",
+      race_bad == [], race_bad)
+home_file = tmp / "id-home-is-a-file"; home_file.write_text("x")
+guard("R22: machine_id never raises, whatever home it is given",
+      lambda: all(retention.machine_id(h_, create=c_) is None
+                  for h_ in (tmp / "no-such-home", home_file, "\0bad") for c_ in (False, True))
+      and home_file.read_text() == "x" and not (tmp / "no-such-home").exists())
+
+cfgR = Path(replay.ENV["CLAUDE_CONFIG_DIR"])
+c_m1 = replay.Conductor(PLUGIN, replay.workspace(), "c1000007-0000-0000-0000-000000000000")
+c_m1.fire(hook_event_name="SessionStart", source="startup")
+c_m2 = replay.Conductor(PLUGIN, replay.workspace(), "c1000008-0000-0000-0000-000000000000")
+c_m2.fire(hook_event_name="SessionStart", source="startup")
+s_m1, s_m2 = c_m1.state(), c_m2.state()
+idR = (cfgR / ID_FILE).read_text().strip() if (cfgR / ID_FILE).is_file() else None
+check("R22: a replayed SessionStart records `machine` equal to the id file in the config folder this test set up",
+      idR is not None and re.fullmatch(r"[0-9a-f]{32}", idR) is not None and s_m1.get("machine") == idR,
+      (s_m1.get("machine"), idR))
+check("R22: a second replayed SessionStart in another workspace records the same id",
+      s_m2.get("machine") == s_m1.get("machine") == idR, (s_m2.get("machine"), s_m1.get("machine")))
+check("R22: no state.json the hook wrote contains `host`", "host" not in s_m1 and "host" not in s_m2,
+      (s_m1.get("host"), s_m2.get("host")))
 
 # A3: `current` is written and read without following a link or hanging, and
 # names its folder by identity, not by spelling.
@@ -695,7 +820,9 @@ check("replays never prune", replay.ENV.get("MAESTRO_RETENTION") == "0")
 wsE = new_ws(tmp, "wsE")
 deadE = session(wsE, "dead0004", sid="dead0004-0000-0000-0000-000000000000", updated=old)
 deadE_state = deadE / "state.json"
-env = {**replay.ENV, "MAESTRO_RETENTION": "1", "HOME": str(home)}
+# The temp home is the config folder too, for the hook (its machine id) and the
+# sweep it starts (transcripts and the id it compares against).
+env = {**replay.ENV, "MAESTRO_RETENTION": "1", "HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude")}
 t0 = time.time()
 r = subprocess.run([sys.executable, str(PLUGIN / "ledger.py")], input=json.dumps({**start, "cwd": str(wsE)}),
                    capture_output=True, text=True, env=env)
@@ -721,6 +848,10 @@ def wait_until(fn, secs):
 
 
 check("and the dead session there is gone soon after", wait_until(lambda: not deadE_state.exists(), 10))
+stE = json.loads((wsE / ".claude/maestro" / SID[:8] / "state.json").read_text())
+check("R22: the hook's own ledger there records the id in the config folder it was given, and no `host`",
+      retention.machine_id(home) is not None and stE.get("machine") == retention.machine_id(home)
+      and "host" not in stE, (stE.get("machine"), retention.machine_id(home)))
 
 # the stamp is claimed atomically and never through a link
 def stamp_repo(name):

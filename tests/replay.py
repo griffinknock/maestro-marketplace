@@ -28,8 +28,11 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN = REPO / "maestro" / "scripts"
-# Never the real Claude config: a test that wants one sets CLAUDE_CONFIG_DIR itself.
+# Never the real Claude config: every hook a test runs gets a temp config folder
+# of its own (a replayed SessionStart writes the machine id there); a test that
+# wants another one sets CLAUDE_CONFIG_DIR itself.
 ENV = {**{k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"},
+       "CLAUDE_CONFIG_DIR": tempfile.mkdtemp(prefix="maestro-config-"),
        "MAESTRO_CAFFEINATE": "0", "MAESTRO_QUIET": "1",
        # A replayed SessionStart must never start the retention sweep; the one
        # test that wants it (retention_units.py) switches it on for its own run.

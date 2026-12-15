@@ -1286,13 +1286,15 @@ def apply(state, payload, d=None):
             state["pid"] = claude_pid()
         except Exception:
             state["pid"] = None
-        # The machine this session runs on: a sweep elsewhere (another
-        # computer, a container sharing the repo) leaves this ledger alone.
+        # The machine this session runs on, as a random id kept in the Claude
+        # config folder (created at the first session start): a sweep
+        # elsewhere (another computer, a container sharing the repo) leaves
+        # this ledger alone.
         try:
-            import socket
-            host = socket.gethostname()
-            if isinstance(host, str) and host:
-                state["host"] = host
+            from retention import machine_id
+            mid = machine_id(create=True)
+            if isinstance(mid, str):
+                state["machine"] = mid
         except Exception:
             pass
 
@@ -1654,8 +1656,9 @@ def maybe_prune(payload, d, now=None, popen=subprocess.Popen):
     """Start the retention sweep for this session's repo, at most once a day.
 
     Only a fresh `startup` of a top-level session. The sweep is a separate,
-    detached process (retention.py is never imported here), so the hook neither
-    waits for it nor can be broken by it. True only when it was started.
+    detached process (this hook imports retention only to read the machine id,
+    never to sweep), so the hook neither waits for it nor can be broken by it.
+    True only when it was started.
     """
     try:
         if os.environ.get("MAESTRO_RETENTION") == "0":
