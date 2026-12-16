@@ -6,9 +6,9 @@
 Serves the dashboard, each watched session's state.json, and any screenshots the
 visual-reviewer produced. Binds to 127.0.0.1 by default; `--lan` also listens on
 the local network so a phone or iPad can reach it. Every GET only reads. Every
-route that changes something (spawn, resume, rename, dismiss a question, the
-music transport) is a POST, answered only for a same-origin JSON request from
-loopback: read-only to every other device and every other web page.
+route that changes something (spawn, resume, rename, dismiss a question) is a
+POST, answered only for a same-origin JSON request from loopback: read-only to
+every other device and every other web page.
 """
 import argparse
 import fcntl
@@ -31,53 +31,6 @@ from urllib.parse import parse_qs, urlparse
 
 import proc
 from retention import SESSION_DIR, _read_state, last_update, resumable, session_live  # noqa: F401  (board.session_live stays a name)
-
-# ── music ───────────────────────────────────────────────────────────────
-# AppleScript against whichever player is actually running. Silently absent on
-# anything but macOS, and never launches an app that is not already open.
-PLAYERS = {"Spotify": "Spotify", "Music": "Music"}
-ACTIONS = {"next": "next track", "prev": "previous track", "playpause": "playpause"}
-
-
-def osa(script, timeout=4):
-    if sys.platform != "darwin":
-        return None
-    try:
-        r = subprocess.run(["osascript", "-e", script], capture_output=True,
-                           text=True, timeout=timeout)
-        return r.stdout.strip() if r.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def running_player():
-    for app in PLAYERS:
-        if osa(f'tell application "System Events" to (name of processes) '
-               f'contains "{app}"') == "true":
-            return app
-    return None
-
-
-def now_playing():
-    app = running_player()
-    if not app:
-        return {"available": False}
-    state = osa(f'tell application "{app}" to player state as string') or ""
-    if "not" in state.lower() or not state:
-        return {"available": True, "app": app, "playing": False}
-    track = osa(f'tell application "{app}" to name of current track') or ""
-    artist = osa(f'tell application "{app}" to artist of current track') or ""
-    return {"available": True, "app": app, "playing": state.lower() == "playing",
-            "track": track, "artist": artist}
-
-
-def music_do(action):
-    app = running_player()
-    if not app or action not in ACTIONS:
-        return {"ok": False}
-    osa(f'tell application "{app}" to {ACTIONS[action]}')
-    time.sleep(0.35)          # let the player settle before we read it back
-    return {"ok": True, **now_playing()}
 
 HERE = Path(__file__).resolve().parent
 INDEX = HERE.parent / "dashboard" / "index.html"
@@ -1064,13 +1017,6 @@ class Handler(BaseHTTPRequestHandler):
                 "localOnly": self.server.server_address[0] in ("127.0.0.1", "localhost"),
             }))
 
-        if u.path == "/api/music":
-            # Reading what is playing is a GET; an action changes something, so
-            # it is a guarded POST, and a GET carrying one does nothing.
-            if "a" in q:
-                return self._not_allowed()
-            return self._send(200, json.dumps(now_playing()))
-
         if u.path == "/api/question":
             sid = q.get("id", [""])[0]
             d = Path(sid) if sid else state_dir(self.root)
@@ -1162,12 +1108,6 @@ class Handler(BaseHTTPRequestHandler):
             dismiss(found[0])
             return self._send(200, json.dumps({"ok": True}))
 
-        if u.path == "/api/music":
-            a = body.get("a") if isinstance(body, dict) else None
-            if not isinstance(a, str) or a not in ACTIONS:
-                return self._send(400, json.dumps({"ok": False, "error": "unknown music action"}))
-            return self._send(200, json.dumps(music_do(a)))
-
         if u.path == "/api/meta":
             d = Path(str(body.get("id") or ""))
             if not (d / "state.json").is_file():
@@ -1223,9 +1163,9 @@ def main():
             subprocess.run(["qrencode", "-t", "ANSIUTF8", "-m", "2", others[0][0]])
         elif others:
             print("  (brew install qrencode to get a scannable code here)")
-        print("\n  Read-only from other devices: spawning, resuming, renaming, dismissing\n"
-              "  a question and the music transport work only from this Mac. Anyone on\n"
-              "  this network can see the board while it is bound this way.")
+        print("\n  Read-only from other devices: spawning, resuming, renaming and\n"
+              "  dismissing a question work only from this Mac. Anyone on this\n"
+              "  network can see the board while it is bound this way.")
 
     if not a.no_open:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()

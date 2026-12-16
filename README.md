@@ -309,16 +309,15 @@ transcript is gone.
   permission, granted on first use.
 
 Everything on the board that changes something is a POST: `/api/spawn`,
-`/api/resume`, `/api/meta`, `/api/dismiss`, and `/api/music` with an action.
-Each refuses any non-loopback client, so over `--lan` other devices can see
-the board but cannot spawn, resume, rename, dismiss a question or drive the
-music transport. Each also refuses anything but a JSON body (`Content-Type:
-application/json`) from the board's own page (`Origin: http://127.0.0.1:<port>`
-or `http://localhost:<port>`) or from no page at all (`curl`), so another site
-open in your browser cannot use them. `GET /api/dismiss`, and a `GET
-/api/music` carrying an action, answer 405. Spawn rejects a repo outside the
-watched roots; Resume and Dismiss accept only a real session folder of a
-watched repo, never a symlink.
+`/api/resume`, `/api/meta` and `/api/dismiss`. Each refuses any non-loopback
+client, so over `--lan` other devices can see the board but cannot spawn,
+resume, rename or dismiss a question. Each also refuses anything but a JSON
+body (`Content-Type: application/json`) from the board's own page (`Origin:
+http://127.0.0.1:<port>` or `http://localhost:<port>`) or from no page at all
+(`curl`), so another site open in your browser cannot use them.
+`GET /api/dismiss` answers 405. Spawn rejects a repo outside the watched
+roots; Resume and Dismiss accept only a real session folder of a watched
+repo, never a symlink.
 
 ### API
 
@@ -330,14 +329,12 @@ watched repo, never a symlink.
 | `GET /api/stream[?id=]` | SSE, pushes on `state.json` mtime change |
 | `GET /api/events` | Last 400 ledger events |
 | `GET /api/question[?id=]` | Pending blocking question, or `null` |
-| `GET /api/music` | What Spotify/Music is playing |
 | `GET /api/shot?p=` | A screenshot, path-checked against the watched roots |
 | `GET /api/net` | Bind address plus reachable tailnet/LAN URLs |
 | `POST /api/spawn` | `{repo,name,prompt,color,newWindow}` — loopback, same-origin JSON only |
 | `POST /api/meta` | `{id,name,color}` — loopback, same-origin JSON only |
 | `POST /api/resume` | `{id}` — opens `claude --resume` in a new tab; loopback, same-origin JSON only, a session folder inside a watched repo |
 | `POST /api/dismiss` | `{id}` — clears the question and `needs_input`; loopback, same-origin JSON only, a session folder inside a watched repo |
-| `POST /api/music` | `{a}` — Spotify/Music transport, `a` is `next\|prev\|playpause`; loopback, same-origin JSON only |
 
 ---
 
@@ -964,9 +961,9 @@ you want repo-scoped lessons shared with the team.
 - Token totals refresh on stop events only: a live agent shows nothing until
   its first `SubagentStop`, and an agent whose stop never matches its node
   (see reaping) keeps `tokens: 0`. Totals are floor values, not billing.
-- The board changes things in five places: spawn a tab, resume a session,
-  rename or recolour one (`meta.json`), dismiss a question, and the music
-  transport. Each is a loopback-only, same-origin JSON POST.
+- The board changes things in four places: spawn a tab, resume a session,
+  rename or recolour one (`meta.json`), and dismiss a question. Each is a
+  loopback-only, same-origin JSON POST.
 - **A session Maestro has deleted cannot be brought back**, and a session whose
   transcript Claude Code has removed leaves History. On a machine with more than
   one Claude config folder, each holds its own machine id, so the cleanup keeps

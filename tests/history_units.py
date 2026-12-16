@@ -440,7 +440,7 @@ finally:
     srv.shutdown()
     board.spawn = real_spawn
 
-# ── B1: dismissing and the music transport change things, so they are guarded POSTs ──
+# ── B1: dismissing changes things, so it is a guarded POST; the music transport is gone ──
 DIS = "abab0001-0000-0000-0000-000000000000"
 dis_dir = edit(session(DIS, {}, pid=111, needs=True, transcript=False), alert="question")
 
@@ -454,10 +454,6 @@ def plant_question(d):
     return snapshot(d)
 
 
-music_calls = []
-real_music_do, real_now_playing = board.music_do, board.now_playing
-board.music_do = lambda a: (music_calls.append(a), {"ok": True, "available": False})[1]
-board.now_playing = lambda: {"available": False}
 srv = ThreadingHTTPServer(("127.0.0.1", 0), board.Handler)
 port = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -500,19 +496,18 @@ try:
           st == 403 and snapshot(dis_dir) == before, st)
     st, _ = post("/api/dismiss", {"id": str(dis_dir)}, ctype="text/plain")
     check("B1: a form POST dismiss is refused and changes nothing", st == 403 and snapshot(dis_dir) == before, st)
+    st, _ = status_get("/api/music")
+    check("music: GET /api/music is gone (404)", st == 404, st)
     st, _ = status_get("/api/music?a=next")
-    check("B1: a GET music action answers 405 and runs nothing", st == 405 and music_calls == [], (st, music_calls))
-    st, body = status_get("/api/music")
-    check("B1: reading what is playing stays a GET", st == 200 and json.loads(body) == {"available": False}, (st, body))
-    st, body = post("/api/music", {"a": "next"})
-    check("B1: POST /api/music runs the action", st == 200 and music_calls == ["next"], (st, body, music_calls))
-    st, _ = post("/api/music", {"a": "next"}, origin="http://evil.example")
-    check("B1: a foreign-origin POST music is refused", st == 403 and music_calls == ["next"], (st, music_calls))
-    st, _ = post("/api/music", {"a": "rm -rf"})
-    check("B1: an unknown music action is refused", st == 400 and music_calls == ["next"], (st, music_calls))
+    check("music: a GET music action is gone (404)", st == 404, st)
+    st, _ = post("/api/music", {"a": "next"})
+    check("music: POST /api/music is gone (404)", st == 404, st)
 finally:
     srv.shutdown()
-    board.music_do, board.now_playing = real_music_do, real_now_playing
+
+check("music: the board has no player helpers",
+      not any(hasattr(board, n) for n in ("music_do", "now_playing", "running_player", "osa", "PLAYERS", "ACTIONS")),
+      [n for n in ("music_do", "now_playing", "running_player", "osa", "PLAYERS", "ACTIONS") if hasattr(board, n)])
 
 # ── B2: History lists only sessions that have certainly ended ──
 import types
@@ -728,9 +723,12 @@ check("B3: nor does the --lan banner", "Read-only, except the music transport" n
 html = (REPO / "maestro" / "dashboard" / "index.html").read_text()
 check("B1: the page dismisses with a JSON POST",
       "fetch('/api/dismiss',{method:'POST',headers:{'Content-Type':'application/json'}" in html)
-check("B1: the page sends a music action as a JSON POST and only reads with a GET",
-      "fetch('/api/music',{method:'POST',headers:{'Content-Type':'application/json'}" in html
-      and "/api/music?" not in html and "/api/music'+" not in html)
+check("music: the page has no music transport",
+      not any(s in html.lower() for s in ("music", "mplay", "mprev", "mnext", 'id="np"', 'id="eq"')))
+check("music: the board's source never mentions music, Spotify or a player",
+      not any(s in board_src.lower() for s in ("music", "spotify", "now_playing", "player")))
+check("music: the README no longer lists a music route or transport",
+      "music" not in (REPO / "README.md").read_text().lower())
 check("B1: the page never puts an id on a dismiss URL", "/api/dismiss?" not in html and "/api/dismiss'+" not in html)
 check("the rail shows each session's one line", "o.line" in html)
 check("the count pill is gone", "railCount" not in html)

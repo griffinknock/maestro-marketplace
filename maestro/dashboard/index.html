@@ -110,21 +110,6 @@
   @keyframes shiver{0%,100%{transform:translateX(-.7px)}50%{transform:translateX(.7px)}}
   @keyframes bow{0%{transform:rotate(0)}30%{transform:rotate(24deg)}100%{transform:rotate(0)}}
 
-  /* ── music ──────────────────────────────────────────────── */
-  #music{display:none;align-items:center;gap:4px;padding:3px 6px 3px 11px;border-radius:999px;
-    border:1px solid var(--line);background:var(--panel)}
-  #music.up{display:flex}
-  #music .np{font-size:11.5px;color:var(--ink2);white-space:nowrap;overflow:hidden;
-    text-overflow:ellipsis;max-width:190px;font-family:var(--mono)}
-  #music .np b{color:var(--ink);font-weight:600}
-  #music button{padding:2px 6px;border:none;background:transparent;font-size:12px}
-  #music button:hover{color:var(--emerald)}
-  .eq{display:inline-flex;align-items:flex-end;gap:1.5px;height:11px;flex:none}
-  .eq i{width:2.5px;background:var(--emerald);border-radius:1px;height:30%}
-  .eq.on i:nth-child(1){animation:eq .7s ease-in-out infinite}
-  .eq.on i:nth-child(2){animation:eq .9s ease-in-out .1s infinite}
-  .eq.on i:nth-child(3){animation:eq .6s ease-in-out .2s infinite}
-  @keyframes eq{0%,100%{height:25%}50%{height:100%}}
 
   /* ── question takeover ──────────────────────────────────── */
   #ask{display:none;margin:16px auto 0;max-width:1800px;padding:0 20px}
@@ -326,7 +311,7 @@
     header>div:nth-of-type(1){min-width:0;flex:1}
     .title{font-size:14px}
     .sub{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-    #music,#collapseSeg{display:none!important}
+    #collapseSeg{display:none!important}
     main{padding:12px 12px calc(48px + env(safe-area-inset-bottom));gap:12px}
     #ask{padding:0 12px}
     #ask .q{font-size:15px} #ask .opt{min-width:100%;max-width:100%}
@@ -361,13 +346,6 @@
     <div class="sub" id="sub">no session</div>
   </div>
   <div class="spacer"></div>
-  <div id="music">
-    <span class="eq" id="eq"><i></i><i></i><i></i></span>
-    <span class="np" id="np"></span>
-    <button id="mPrev" title="previous">⏮</button>
-    <button id="mPlay" title="play / pause">⏯</button>
-    <button id="mNext" title="next">⏭</button>
-  </div>
   <div class="seg" id="collapseSeg">
     <button data-c="auto" class="on">auto-collapse</button>
     <button data-c="all">expand all</button>
@@ -569,30 +547,6 @@ $('#maestro').onclick=()=>{
   toast(['tempo giusto.','the orchestra thanks you.','molto bene.','da capo.','bravo.'][Math.floor(Math.random()*5)]);
   setTimeout(()=>{m.dataset.mood=was;MOOD=was;},2000);
 };
-
-/* ── music ──────────────────────────────────────────────────── */
-async function music(action){
-  try{
-    // Reading is a GET; an action changes something, so it is a JSON POST,
-    // which the board accepts only from this machine.
-    const r=action
-      ? await fetch('/api/music',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({a:action})})
-      : await fetch('/api/music');
-    if(action&&!r.ok){ toast('Music controls work only on the Mac running the board.',4000); return; }
-    const m=await r.json();
-    const bar=$('#music');
-    if(!m||!m.available){bar.classList.remove('up');return;}
-    bar.classList.add('up');
-    $('#eq').classList.toggle('on',!!m.playing);
-    $('#np').innerHTML=m.track?`<b>${esc(m.track)}</b>${m.artist?' · '+esc(m.artist):''}`
-      :`<span style="color:var(--ink3)">${esc(m.app||'')} paused</span>`;
-  }catch(e){$('#music').classList.remove('up');}
-}
-$('#mPrev').onclick=()=>music('prev');
-$('#mNext').onclick=()=>music('next');
-$('#mPlay').onclick=()=>music('playpause');
-music(); setInterval(()=>music(),6000);
 
 /* ── question takeover ──────────────────────────────────────── */
 let notified=null;
