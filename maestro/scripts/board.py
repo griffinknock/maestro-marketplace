@@ -362,6 +362,12 @@ def _finite(v):
     return f if math.isfinite(f) else None
 
 
+def idle_hand():
+    """MAESTRO_IDLE_HAND=1: a live session whose turn has ended, with no agent
+    running, also asks for you (it is waiting for your next message)."""
+    return os.environ.get("MAESTRO_IDLE_HAND") == "1"
+
+
 def _row(repo, d, s, alive, now):
     """One rail item for a session already read and judged live or not. A
     session that is not live shows no running agents and never asks for you."""
@@ -385,7 +391,8 @@ def _row(repo, d, s, alive, now):
         "depth": max([x for x in depth if isinstance(x, (int, float))], default=0),
         "lanes": len({n.get("lane") or n.get("id") for n in nodes}),
         "liveSession": alive,
-        "needsInput": alive and (bool(s.get("needs_input")) or q),
+        "needsInput": alive and (bool(s.get("needs_input")) or q
+                                 or (idle_hand() and not s.get("turn_open") and not running)),
         "updated": updated,
         "conductor": (s.get("nodes") or {}).get("root", {}).get("status"),
         "line": one_line(s, m, d, alive),
@@ -775,6 +782,7 @@ def dismiss(d):
             return
         s["needs_input"] = False
         s.pop("alert", None)
+        s.pop("waiting_on", None)
         tmp = d / "state.tmp"
         out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
                       | getattr(os, "O_CLOEXEC", 0), 0o644)

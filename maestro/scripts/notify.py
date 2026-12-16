@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Maestro notifier — makes a blocking question impossible to miss.
 
-Fires on the Notification hook. Four channels, all best-effort:
+Fires on the Notification hook. Three channels, all best-effort:
   1. macOS Notification Center, with a distinct sound
   2. a terminal escape (OSC 9 / OSC 777) so the terminal itself flags the tab
   3. ntfy.sh push to your phone, if MAESTRO_NTFY_TOPIC is set
-  4. a flag on the ledger so the board takes over the screen with the question
+The board's flag is the ledger's (ledger.py, under its lock): this script never
+writes state.json, so the two hooks cannot overwrite each other.
 
 Env:
   MAESTRO_NTFY_TOPIC   ntfy.sh topic for phone push (pick something unguessable)
@@ -119,20 +120,6 @@ def main():
         title = ("Maestro needs you" if loud else "Maestro finished") + f" — {project}"
         body = (payload.get("message") or
                 ("waiting on a decision" if loud else "the wave is done"))[:300]
-
-    # Board takeover flag.
-    if d:
-        try:
-            sf = d / "state.json"
-            s = json.loads(sf.read_text())
-            s["needs_input"] = loud
-            s["alert"] = {"at": time.time(), "kind": kind, "loud": loud,
-                          "title": title, "body": body, "question": q}
-            tmp = sf.with_suffix(".tmp")
-            tmp.write_text(json.dumps(s, default=str))
-            tmp.replace(sf)
-        except (OSError, json.JSONDecodeError):
-            pass
 
     if not QUIET:
         mac_notify(title, body, loud)

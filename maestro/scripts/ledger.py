@@ -1270,6 +1270,31 @@ def touch_file(n, path, wrote=False):
     n["last_file"] = path
 
 
+# Notifications that mean something is blocked on the user. Others (idle,
+# an agent finished) never raise the hand, and never lower a raised one.
+BLOCKING = ("permission_prompt", "agent_needs_input", "elicitation")
+
+
+def clear_need(state):
+    """Nothing is blocked on the user any more."""
+    state["needs_input"] = False
+    state.pop("waiting_on", None)
+    state.pop("alert", None)
+
+
+def settle_wait(state, who):
+    """`who` finished a call. A blocking prompt waits on the calls that were in
+    flight when it showed (one of them is the call it is about); once each of
+    them has finished, it has been answered. A prompt that showed with nothing
+    in flight is left to the user's next message, a stop or the session end."""
+    w = state.get("waiting_on")
+    if not isinstance(w, list) or who not in w:
+        return
+    w.remove(who)
+    if not w:
+        clear_need(state)
+
+
 def apply(state, payload, d=None):
     ev = payload.get("hook_event_name") or ""
     now = time.time()
@@ -1334,6 +1359,7 @@ def apply(state, payload, d=None):
             state["turn_open"] = True
         tool = payload.get("tool_name") or "?"
         n.pop("in_tool_since", None)
+        settle_wait(state, me)
         n["tools"][tool] = n["tools"].get(tool, 0) + 1
         n["last_tool"] = tool
         ti = payload.get("tool_input") or {}
@@ -1392,6 +1418,8 @@ def apply(state, payload, d=None):
             n = next((v for v in state["nodes"].values()
                       if v["type"] == canon_type(atype) and v["status"] == "running"), None)
         if n:
+            n.pop("in_tool_since", None)     # a stopped agent has no call in flight
+            settle_wait(state, n["id"])
             record_stop(n, payload, d, now, queued=bool(
                 state.get("turn_open")
                 and (n.get("background") or n["id"] in state.get("teammates", {}))))
@@ -1417,7 +1445,12 @@ def apply(state, payload, d=None):
 
     elif ev == "Notification":
         kind = payload.get("notification_type") or payload.get("matcher") or ""
-        state["needs_input"] = kind in ("permission_prompt", "agent_needs_input", "idle_prompt")
+        if kind in BLOCKING:
+            state["needs_input"] = True
+            state["waiting_on"] = sorted(
+                k for k, v in state["nodes"].items()
+                if isinstance(v, dict) and v.get("in_tool_since")
+                and v.get("status") not in ("done", "failed", "orphaned"))
         state["notes"].append({"at": now, "kind": kind,
                                "text": (payload.get("message") or "")[:200]})
         del state["notes"][:-50]
@@ -1444,7 +1477,7 @@ def apply(state, payload, d=None):
 
     elif ev == "Stop":
         state["nodes"][ROOT]["status"] = "idle"
-        state["needs_input"] = False
+        clear_need(state)
         state["turn_open"] = False
         state["root_stop_at"] = now
         for v in state["nodes"].values():
@@ -1463,6 +1496,7 @@ def apply(state, payload, d=None):
         if not payload.get("agent_id"):
             state["turn_open"] = True
             state["prompt_at"] = now
+            clear_need(state)            # the user is here: nothing waits on them
             for v in state["nodes"].values():
                 if v.get("report_status") == "queued":
                     v["report_status"] = "delivered"
@@ -1471,7 +1505,7 @@ def apply(state, payload, d=None):
     elif ev == "SessionEnd":
         state["nodes"][ROOT]["status"] = "done"
         state["nodes"][ROOT]["ended"] = now
-        state["needs_input"] = False
+        clear_need(state)
         if d is not None:
             try:
                 (Path(d) / "question.json").unlink()

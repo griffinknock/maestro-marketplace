@@ -809,6 +809,7 @@ so one orphaned by a deleted session dir dies on its own.
 | `MAESTRO_CLAUDE_PID` | unset | Set by Maestro itself, in its tests: the Claude Code pid to record instead of walking up the process tree |
 | `MAESTRO_DEBUG` | off | `1` sends hook errors to stderr |
 | `MAESTRO_QUIET` | off | `1` suppresses every alert channel except the board |
+| `MAESTRO_IDLE_HAND` | off | `1` also shows `✋` on the board for a live session whose turn has ended with no agent running, waiting for your next message. Off, `✋` means something is blocked on you: a permission prompt, a question, an agent asking for input |
 | `MAESTRO_SOUND` | `Submarine` | macOS notification sound |
 | `MAESTRO_NTFY_TOPIC` | unset | ntfy.sh topic for phone push |
 | `MAESTRO_NTFY_SERVER` | `https://ntfy.sh` | Self-hosted ntfy |

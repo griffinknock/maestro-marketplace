@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from replay import Conductor, workspace, PLUGIN, ENV, IDLE_FRAME, report_text
+from replay import Conductor, workspace, PLUGIN, ENV, IDLE_FRAME, report_text, REPO
 
 FAILURES = []
 
@@ -945,6 +945,106 @@ def prompt_hook_case():
           all("ledger.py" in x for x in cmds) and not any("reorchestrate" in x for x in cmds), cmds)
 
 
+def needs_you_case():
+    print("\n  needs-you: set while something blocks on you, cleared once it is answered")
+    sys.path.insert(0, str(PLUGIN))
+    import board
+    ws = workspace()
+    sid = "hand0000-0000-0000-0000-000000000000"
+    c = Conductor(PLUGIN, ws, sid)
+    c.fire(hook_event_name="SessionStart", source="startup")
+    c.fire(hook_event_name="UserPromptSubmit", prompt="go")
+    need = lambda: c.state().get("needs_input")
+    prompt = lambda kind="permission_prompt": c.fire(
+        hook_event_name="Notification", notification_type=kind, message="Claude needs your permission")
+
+    # The dialog case: the root asks, the prompt shows, the answer comes back mid-turn.
+    c.fire(hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input={"questions": []})
+    prompt()
+    check("a permission prompt sets needs_input", need() is True, c.state().get("needs_input"))
+    c.fire(hook_event_name="PostToolUse", tool_name="AskUserQuestion", tool_input={}, tool_response={})
+    check("answering it clears needs_input before the turn ends",
+          need() is False and c.state().get("turn_open") is True, (need(), c.state().get("turn_open")))
+    check("and leaves no wait behind", "waiting_on" not in c.state(), c.state().get("waiting_on"))
+
+    # Another call in flight when the prompt showed: it may be the one waiting.
+    aid = c.dispatch(1, names=["scout-hand"])["scout-hand"]
+    c.fire(hook_event_name="PreToolUse", tool_name="Bash", agent_id=aid, tool_input={"command": "sleep 1"})
+    c.fire(hook_event_name="PreToolUse", tool_name="Bash", tool_input={"command": "rm x"})
+    prompt()
+    c.fire(hook_event_name="PostToolUse", tool_name="Bash", tool_input={}, tool_response={})
+    check("a prompt stays while another call in flight at the prompt has not finished", need() is True)
+    c.fire(hook_event_name="PostToolUse", tool_name="Bash", agent_id=aid, tool_input={}, tool_response={})
+    check("and clears once every call in flight at the prompt has finished", need() is False)
+
+    c.fire(hook_event_name="PreToolUse", tool_name="Bash", agent_id=aid, tool_input={"command": "ls"})
+    prompt()
+    check("a subagent's prompt sets needs_input", need() is True)
+    c.fire(hook_event_name="SubagentStop", agent_id=aid, agent_type="scout-hand")
+    check("a subagent that stops settles its wait", need() is False)
+
+    # Nothing in flight: only the user's own message, a stop or the end clears it.
+    prompt()
+    c.fire(hook_event_name="PreToolUse", tool_name="Read", tool_input={"file_path": "/x"})
+    c.fire(hook_event_name="PostToolUse", tool_name="Read", tool_input={"file_path": "/x"}, tool_response={})
+    check("with nothing in flight at the prompt, a later tool call does not clear it", need() is True)
+    c.fire(hook_event_name="UserPromptSubmit", prompt="hi", agent_id=aid)
+    check("a subagent's prompt submit does not clear it", need() is True)
+    c.fire(hook_event_name="UserPromptSubmit", prompt="answered")
+    check("the user's next message clears it", need() is False and "waiting_on" not in c.state())
+
+    # Soft notifications never raise the hand, and never lower a raised one.
+    prompt("idle_prompt")
+    check("an idle notification does not set needs_input", need() is False)
+    c.fire(hook_event_name="PreToolUse", tool_name="AskUserQuestion", tool_input={"questions": []})
+    prompt()
+    prompt("agent_completed")
+    prompt("idle_prompt")
+    check("a soft notification does not hide an open prompt", need() is True)
+    c.fire(hook_event_name="PostToolUse", tool_name="AskUserQuestion", tool_input={}, tool_response={})
+    check("the answer still clears it", need() is False)
+    prompt("elicitation")
+    check("an elicitation sets needs_input", need() is True)
+    c.fire(hook_event_name="Stop")
+    check("a stop clears it and its wait", need() is False and "waiting_on" not in c.state())
+
+    # One writer: notify.py raises its alerts but leaves state.json to the ledger.
+    prompt()
+    before = (c.dir / "state.json").read_bytes()
+    r = subprocess.run([sys.executable, str(PLUGIN / "notify.py")], capture_output=True, text=True, env=ENV,
+                       input=json.dumps({"session_id": sid, "cwd": str(ws), "hook_event_name": "Notification",
+                                         "notification_type": "idle_prompt", "message": "x"}))
+    check("notify.py leaves state.json to the ledger",
+          r.returncode == 0 and (c.dir / "state.json").read_bytes() == before, r.stderr)
+
+    # The board: idle sessions raise the hand only when MAESTRO_IDLE_HAND=1.
+    now = time.time()
+    d = Path(tempfile.mkdtemp())
+    idle = {"session_id": sid, "turn_open": False, "needs_input": False, "updated": now,
+            "nodes": {"root": {"id": "root", "status": "idle"}}}
+    (d / "state.json").write_text(json.dumps(idle))
+    saved = os.environ.pop("MAESTRO_IDLE_HAND", None)
+    try:
+        row = lambda s, alive=True: board._row(ws, d, s, alive, now)["needsInput"]
+        check("an idle session does not ask for you by default", row(idle) is False)
+        os.environ["MAESTRO_IDLE_HAND"] = "0"
+        check("nor with MAESTRO_IDLE_HAND=0", row(idle) is False)
+        os.environ["MAESTRO_IDLE_HAND"] = "1"
+        check("with MAESTRO_IDLE_HAND=1 an idle session asks for you", row(idle) is True)
+        check("but not while its turn is open", row({**idle, "turn_open": True}) is False)
+        check("nor while an agent is running", row({**idle, "nodes": {
+            **idle["nodes"], "a": {"id": "a", "status": "running"}}}) is False)
+        check("nor once the session is not live", row(idle, alive=False) is False)
+        os.environ.pop("MAESTRO_IDLE_HAND")
+        check("a blocked session asks for you with the preference off",
+              row({**idle, "turn_open": True, "needs_input": True}) is True)
+    finally:
+        os.environ.pop("MAESTRO_IDLE_HAND", None)
+        if saved is not None:
+            os.environ["MAESTRO_IDLE_HAND"] = saved
+    check("the README documents MAESTRO_IDLE_HAND", "`MAESTRO_IDLE_HAND`" in (REPO / "README.md").read_text())
+
+
 def stale_flag_case():
     print("\n  finished and dead sessions do not ask for you")
     sys.path.insert(0, str(PLUGIN))
@@ -1204,6 +1304,7 @@ def main():
     description_case()
     late_report_case()
     prompt_hook_case()
+    needs_you_case()
     stale_flag_case()
     post_guard_case()
     print("\n  " + ("PASS" if not FAILURES else f"FAIL ({len(FAILURES)})"))
