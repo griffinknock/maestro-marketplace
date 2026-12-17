@@ -28,9 +28,6 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PLUGIN = REPO / "maestro" / "scripts"
-# The user's own board preferences never reach a test, in-process or in a hook;
-# a test that wants one sets it itself.
-os.environ.pop("MAESTRO_IDLE_HAND", None)
 # Never the real Claude config: every hook a test runs gets a temp config folder
 # of its own (a replayed SessionStart writes the machine id there); a test that
 # wants another one sets CLAUDE_CONFIG_DIR itself.
@@ -50,6 +47,10 @@ ENV = {**{k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"},
        # A replayed SessionStart records this pid instead of walking the real
        # process tree. Above macOS's pid ceiling, so it is never a live process.
        "MAESTRO_CLAUDE_PID": "4242424"}
+# This process too: board code a test runs in-process reads the temp config
+# folder (its settings.json, its transcripts), never the user's own. A test
+# that wants another one sets CLAUDE_CONFIG_DIR itself.
+os.environ["CLAUDE_CONFIG_DIR"] = ENV["CLAUDE_CONFIG_DIR"]
 
 # Which events each script is actually wired to in maestro/hooks/hooks.json.
 # Replaying a wiring that does not ship would prove nothing.

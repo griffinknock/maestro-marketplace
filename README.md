@@ -809,7 +809,6 @@ so one orphaned by a deleted session dir dies on its own.
 | `MAESTRO_CLAUDE_PID` | unset | Set by Maestro itself, in its tests: the Claude Code pid to record instead of walking up the process tree |
 | `MAESTRO_DEBUG` | off | `1` sends hook errors to stderr |
 | `MAESTRO_QUIET` | off | `1` suppresses every alert channel except the board |
-| `MAESTRO_IDLE_HAND` | off | `1` also shows `✋` on the board for a live session whose turn has ended with no agent running, waiting for your next message. Off, `✋` means something is blocked on you: a permission prompt, a question, an agent asking for input |
 | `MAESTRO_SOUND` | `Submarine` | macOS notification sound |
 | `MAESTRO_NTFY_TOPIC` | unset | ntfy.sh topic for phone push |
 | `MAESTRO_NTFY_SERVER` | `https://ntfy.sh` | Self-hosted ntfy |
@@ -838,6 +837,16 @@ so one orphaned by a deleted session dir dies on its own.
 | `MAESTRO_LOCK_STALE_S` | `10.0` | Seconds before a sweep lock is considered stale under contention |
 | `MAESTRO_LOCK_TIMEOUT_S` | `4.0` | Seconds a sweep command retries a busy lock before giving up |
 | `MAESTRO_LOCK_HARD_STALE_S` | `3600` | Seconds before a lock holder on another host is presumed gone |
+
+**Board settings.** The board's preferences live in
+`~/.claude/maestro/settings.json` (`$CLAUDE_CONFIG_DIR/maestro/settings.json`),
+a JSON object. The board reads it while it runs, so an edit applies within a
+few seconds, with no restart. A missing or unreadable file, or a value of the
+wrong type, means the default.
+
+| Key | Default | Effect |
+|---|---|---|
+| `idle_hand` | `false` | `true` also shows `✋` on the board for a live session whose turn has ended with no agent running, waiting for your next message. Off, `✋` means something is blocked on you: a permission prompt, a question, an agent asking for input |
 
 ---
 

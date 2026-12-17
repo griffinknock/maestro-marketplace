@@ -27,9 +27,9 @@ sys.path.insert(0, str(PLUGIN))
 import proc
 import retention
 
-# Never the real Claude config, here or in any subprocess started from here;
-# the one check that wants CLAUDE_CONFIG_DIR sets it for its own subprocess.
-os.environ.pop("CLAUDE_CONFIG_DIR", None)
+# Never the real Claude config, here or in any subprocess started from here:
+# replay set this process's CLAUDE_CONFIG_DIR to its temp config folder; a
+# check that wants another one sets it for its own subprocess.
 
 FAILURES = []
 
@@ -42,7 +42,7 @@ def check(name, cond, detail=""):
 
 _replay_cfg = replay.ENV.get("CLAUDE_CONFIG_DIR") or ""
 check("D: no test process here reads the real Claude config, and every hook it runs gets a temp one",
-      "CLAUDE_CONFIG_DIR" not in os.environ and bool(_replay_cfg)
+      os.environ.get("CLAUDE_CONFIG_DIR") == _replay_cfg and bool(_replay_cfg)
       and Path(_replay_cfg).resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
       and Path(_replay_cfg).resolve() != (Path.home() / ".claude").resolve(), _replay_cfg)
 

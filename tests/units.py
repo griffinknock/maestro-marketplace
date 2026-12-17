@@ -1017,32 +1017,38 @@ def needs_you_case():
     check("notify.py leaves state.json to the ledger",
           r.returncode == 0 and (c.dir / "state.json").read_bytes() == before, r.stderr)
 
-    # The board: idle sessions raise the hand only when MAESTRO_IDLE_HAND=1.
+    # The board: idle sessions raise the hand only when the board's settings
+    # file turns it on; a config folder of this check's own, never the user's.
     now = time.time()
     d = Path(tempfile.mkdtemp())
     idle = {"session_id": sid, "turn_open": False, "needs_input": False, "updated": now,
             "nodes": {"root": {"id": "root", "status": "idle"}}}
     (d / "state.json").write_text(json.dumps(idle))
-    saved = os.environ.pop("MAESTRO_IDLE_HAND", None)
+    cfg = Path(tempfile.mkdtemp(prefix="maestro-units-cfg-"))
+    (cfg / "maestro").mkdir()
+    saved = os.environ.get("CLAUDE_CONFIG_DIR")
+    os.environ["CLAUDE_CONFIG_DIR"] = str(cfg)
     try:
+        prefs = lambda v: (cfg / "maestro" / "settings.json").write_text(json.dumps({"idle_hand": v}))
         row = lambda s, alive=True: board._row(ws, d, s, alive, now)["needsInput"]
         check("an idle session does not ask for you by default", row(idle) is False)
-        os.environ["MAESTRO_IDLE_HAND"] = "0"
-        check("nor with MAESTRO_IDLE_HAND=0", row(idle) is False)
-        os.environ["MAESTRO_IDLE_HAND"] = "1"
-        check("with MAESTRO_IDLE_HAND=1 an idle session asks for you", row(idle) is True)
+        prefs(False)
+        check("nor with idle_hand off", row(idle) is False)
+        prefs(True)
+        check("with idle_hand on an idle session asks for you", row(idle) is True)
         check("but not while its turn is open", row({**idle, "turn_open": True}) is False)
         check("nor while an agent is running", row({**idle, "nodes": {
             **idle["nodes"], "a": {"id": "a", "status": "running"}}}) is False)
         check("nor once the session is not live", row(idle, alive=False) is False)
-        os.environ.pop("MAESTRO_IDLE_HAND")
+        (cfg / "maestro" / "settings.json").unlink()
         check("a blocked session asks for you with the preference off",
               row({**idle, "turn_open": True, "needs_input": True}) is True)
     finally:
-        os.environ.pop("MAESTRO_IDLE_HAND", None)
-        if saved is not None:
-            os.environ["MAESTRO_IDLE_HAND"] = saved
-    check("the README documents MAESTRO_IDLE_HAND", "`MAESTRO_IDLE_HAND`" in (REPO / "README.md").read_text())
+        if saved is None:
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        else:
+            os.environ["CLAUDE_CONFIG_DIR"] = saved
+    check("the README documents the board's idle_hand setting", "`idle_hand`" in (REPO / "README.md").read_text())
 
 
 def stale_flag_case():

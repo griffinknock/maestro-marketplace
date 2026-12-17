@@ -24,9 +24,6 @@ from replay import PLUGIN, REPO
 sys.path.insert(0, str(PLUGIN))
 import board
 
-# History looks for transcripts under $CLAUDE_CONFIG_DIR when it is set: never
-# the real one here.
-os.environ.pop("CLAUDE_CONFIG_DIR", None)
 
 FAILURES = []
 
@@ -37,8 +34,6 @@ def check(name, cond, detail=""):
         FAILURES.append(name)
 
 
-check("D: History in this process never reads the real Claude config",
-      "CLAUDE_CONFIG_DIR" not in os.environ)
 
 LIVE_A = "aaaa0001-0000-0000-0000-000000000000"
 LIVE_B = "bbbb0002-0000-0000-0000-000000000000"
@@ -66,6 +61,11 @@ now = time.time()
 root = Path(tempfile.mkdtemp(prefix="maestro-history-roots-"))
 home = Path(tempfile.mkdtemp(prefix="maestro-history-home-"))
 (home / ".claude" / "projects" / "p").mkdir(parents=True)
+# History looks for transcripts, and the board for its settings, under
+# $CLAUDE_CONFIG_DIR: this run's temp home, never the real one.
+os.environ["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
+check("D: History in this process never reads the real Claude config",
+      Path(os.environ["CLAUDE_CONFIG_DIR"]).resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()))
 repo = root / "shop"
 (repo / ".git").mkdir(parents=True)
 base = repo / ".claude" / "maestro"

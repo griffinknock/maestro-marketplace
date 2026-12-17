@@ -30,7 +30,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import proc
-from retention import SESSION_DIR, _read_state, last_update, resumable, session_live  # noqa: F401  (board.session_live stays a name)
+from retention import (SESSION_DIR, _read_state, config_dir, last_update, resumable,  # noqa: F401
+                       session_live)  # (board.session_live stays a name)
 
 HERE = Path(__file__).resolve().parent
 INDEX = HERE.parent / "dashboard" / "index.html"
@@ -362,10 +363,77 @@ def _finite(v):
     return f if math.isfinite(f) else None
 
 
+# ── preferences ────────────────────────────────────────────────────────
+# The board's own settings, in <config>/maestro/settings.json. Read while the
+# board runs, so an edit applies on the next poll with no restart.
+SETTINGS_DEFAULTS = {"idle_hand": False}
+SETTINGS_MAX = 65536                # bytes; a larger file is not settings
+_SETTINGS = [None, None]            # [the file's identity when last read, its values]
+_SETTINGS_LOCK = threading.Lock()
+
+
+def settings_path():
+    """<config>/maestro/settings.json, where <config> is $CLAUDE_CONFIG_DIR when
+    set, else ~/.claude."""
+    return config_dir() / "maestro" / "settings.json"
+
+
+def _read_settings(fd):
+    """The JSON value in the open settings file `fd`, or None."""
+    chunks, n = [], 0
+    while n <= SETTINGS_MAX:
+        b = os.read(fd, SETTINGS_MAX + 1 - n)
+        if not b:
+            break
+        chunks.append(b)
+        n += len(b)
+    if n > SETTINGS_MAX:
+        return None
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
+def settings():
+    """The board's preferences: each known key of settings.json over its
+    default. The file is read again only when it changes (its inode, mtime or
+    size), so an edit takes effect on the next call. A file that is missing,
+    unreadable, not a plain file (a symlink, a folder, a FIFO), too large or
+    not a JSON object gives the defaults, and so does a key whose value is not
+    of the default's type. Never raises."""
+    out = dict(SETTINGS_DEFAULTS)
+    fd = None
+    try:
+        p = settings_path()
+        st = os.lstat(p)
+        if not stat.S_ISREG(st.st_mode):
+            return out
+        with _SETTINGS_LOCK:
+            if _SETTINGS[0] == (str(p), st.st_ino, st.st_mtime_ns, st.st_size):
+                return dict(_SETTINGS[1])
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return out
+        key = (str(p), st.st_ino, st.st_mtime_ns, st.st_size)
+        data = _read_settings(fd)
+    except (OSError, ValueError, RuntimeError, KeyError, RecursionError):
+        return out                  # ValueError: bad JSON, bad UTF-8, a NUL in the path
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if isinstance(data, dict):
+        for k, default in SETTINGS_DEFAULTS.items():
+            v = data.get(k)
+            if type(v) is type(default):
+                out[k] = v
+    with _SETTINGS_LOCK:
+        _SETTINGS[:] = [key, dict(out)]
+    return out
+
+
 def idle_hand():
-    """MAESTRO_IDLE_HAND=1: a live session whose turn has ended, with no agent
-    running, also asks for you (it is waiting for your next message)."""
-    return os.environ.get("MAESTRO_IDLE_HAND") == "1"
+    """settings.json's `idle_hand`: a live session whose turn has ended, with
+    no agent running, also asks for you (it is waiting for your next message)."""
+    return settings()["idle_hand"]
 
 
 def _row(repo, d, s, alive, now):
